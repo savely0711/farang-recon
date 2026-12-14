@@ -163,6 +163,8 @@ def build_listing(text: str, schema: dict | None = None,
     try:
         resp = _get_client().messages.create(
             model=_MODEL,
+            # Haiku 5.5 по умолчанию «думает» перед ответом — для разбора не нужно, лишние токены
+            thinking={"type": "disabled"},
             max_tokens=3000,
             system=_SYSTEM + _schema_hint(schema or {}),
             messages=[{"role": "user", "content": text[:6000]}],
@@ -171,7 +173,7 @@ def build_listing(text: str, schema: dict | None = None,
         # чтобы в логе было видно причину, а не общее «нет JSON в ответе».
         if getattr(resp, "stop_reason", None) == "max_tokens":
             return {**fail, "reason": "пост слишком длинный, ИИ не уложился в ответ"}
-        data = _extract_json(resp.content[0].text)
+        data = _extract_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
     except Exception as e:  # noqa: BLE001
         return {**fail, "reason": f"ИИ не ответил: {e}"}
 

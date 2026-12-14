@@ -154,11 +154,13 @@ def classify(text: str) -> dict:
     try:
         resp = _get_client().messages.create(
             model=_MODEL,
+            # Haiku 5.5 по умолчанию «думает» перед ответом — для разбора не нужно, лишние токены
+            thinking={"type": "disabled"},
             max_tokens=300,
             system=_SYSTEM,
             messages=[{"role": "user", "content": text[:4000]}],
         )
-        data = _extract_json(resp.content[0].text)
+        data = _extract_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
     except Exception as e:  # noqa: BLE001 — любой сбой не должен ронять прогон
         print(f"  ⚠ ИИ не разобрал пост ({e}); помечаю other")
         return {"is_listing": True, "category": "other", "price_thb": None,

@@ -135,11 +135,13 @@ def parse(text: str) -> dict:
     try:
         resp = _get_client().messages.create(
             model=_MODEL,
+            # Haiku 5.5 по умолчанию «думает» перед ответом — для разбора не нужно, лишние токены
+            thinking={"type": "disabled"},
             max_tokens=550,
             system=_SYSTEM,
             messages=[{"role": "user", "content": text[:4000]}],
         )
-        data = _extract_json(resp.content[0].text)
+        data = _extract_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
     except Exception as e:  # noqa: BLE001 — сбой ИИ не роняет прогон
         print(f"  ⚠ ИИ не разобрал пост ({e}); беру разбор правилами")
         return empty
