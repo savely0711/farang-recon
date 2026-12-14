@@ -33,7 +33,7 @@ from anthropic import Anthropic  # noqa: E402
 
 from classify import _extract_json  # noqa: E402  — тот же надёжный разбор JSON
 
-_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
+_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 # Выключатель на случай «денег нет, но парсить надо»: REALTY_AI=0 → только правила.
 AI_ENABLED = os.environ.get("REALTY_AI", "1") != "0"
 
@@ -135,7 +135,7 @@ def parse(text: str) -> dict:
     try:
         resp = _get_client().messages.create(
             model=_MODEL,
-            max_tokens=400,
+            max_tokens=550,
             system=_SYSTEM,
             messages=[{"role": "user", "content": text[:4000]}],
         )

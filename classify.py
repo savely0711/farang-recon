@@ -25,7 +25,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 from anthropic import Anthropic
 from categories import ALL_CATEGORIES, CATEGORY_LIST_FOR_PROMPT
 
-_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
+_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 _client = None
 
 
@@ -154,7 +154,7 @@ def classify(text: str) -> dict:
     try:
         resp = _get_client().messages.create(
             model=_MODEL,
-            max_tokens=200,
+            max_tokens=300,
             system=_SYSTEM,
             messages=[{"role": "user", "content": text[:4000]}],
         )

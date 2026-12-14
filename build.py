@@ -28,7 +28,7 @@ from anthropic import Anthropic  # noqa: E402
 from categories import CATEGORY_LIST_FOR_PROMPT  # noqa: E402
 from classify import _extract_json  # noqa: E402
 
-_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-4-5-20251001")
+_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
 _client = None
 
 # Категории, которые на сайт не идут: «other» — не товар.
@@ -163,7 +163,7 @@ def build_listing(text: str, schema: dict | None = None,
     try:
         resp = _get_client().messages.create(
             model=_MODEL,
-            max_tokens=2000,
+            max_tokens=3000,
             system=_SYSTEM + _schema_hint(schema or {}),
             messages=[{"role": "user", "content": text[:6000]}],
         )
