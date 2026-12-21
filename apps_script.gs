@@ -30,7 +30,9 @@
  * КТО КАКОЙ КОЛОНКОЙ УПРАВЛЯЕТ:
  *   «Написали?»    — рассылка «первое касание». С 01.09.2026 она ОСТАНОВЛЕНА
  *                    (решение Савелия), колонка осталась как история.
- *                    Значения: Нет / Да / Премиум / Не доставлено.
+ *                    Значения: Нет / Да / Премиум / Не доставлено; шаги
+ *                    авто-диалога: Спросили / Напомнили / Актуально /
+ *                    Разместили / Вручную / Молчит (21.12.2026).
  *   «Присутствие»  — воронка продавца, ОНА ЖЕ определяет вкладку.
  *                    Значения: пусто / нет ответа / согласен / зарегистрирован / отказ.
  *                    Пусто и «нет ответа» → вкладка «Новые».
@@ -106,7 +108,7 @@ var HEADER = ['Ник', 'Ссылка', 'Канал', 'Категория', 'Д�
 var NICK_COL = 1;       // A — ник автора
 var LINK_COL = 2;       // B — ссылка на пост (ключ дубля)
 var TEXT_COL = 6;       // F — «Описание» (второй ключ дубля: тот же текст)
-var WRITTEN_COL = 7;    // G — «Написали?» (рассылка остановлена, колонка-история)
+var WRITTEN_COL = 7;    // G — «Написали?» (с 21.12.2026 — шаг авто-диалога)
 var PRESENCE_COL = 8;   // H — «Присутствие» (воронка; определяет вкладку)
 var SITE_COL = 9;       // I — «На сайте»
 var NOSITE_COL = SITE_COL; // старое имя — чтобы не ломать прежние вызовы
@@ -116,7 +118,15 @@ var ST_DONE = 'Да';
 var ST_TODO = 'Нет';
 var ST_PREMIUM = 'Премиум';             // пишут только Premium
 var ST_UNDELIVERABLE = 'Не доставлено'; // личка закрыта, ник исчез
-var STATUSES = [ST_DONE, ST_TODO, ST_PREMIUM, ST_UNDELIVERABLE];
+// Шаги авто-диалога бота рассылки (21.12.2026, dialog.py)
+var ST_ASKED = 'Спросили';       // ушло «актуально?»
+var ST_REMINDED = 'Напомнили';   // молчал 2 дня — одно напоминание
+var ST_ACTUAL = 'Актуально';     // ответил «да» — спросили про размещение
+var ST_PLACED = 'Разместили';    // согласился — отправили ссылку на карточку
+var ST_MANUAL = 'Вручную';       // «нет» / продано / непонятно — ведёт Савелий
+var ST_SILENT = 'Молчит';        // не ответил и на напоминание
+var STATUSES = [ST_DONE, ST_TODO, ST_PREMIUM, ST_UNDELIVERABLE,
+                ST_ASKED, ST_REMINDED, ST_ACTUAL, ST_PLACED, ST_MANUAL, ST_SILENT];
 
 // ── значения колонки «Присутствие» (пусто = ещё не трогали) ──
 var PR_NO_ANSWER = 'нет ответа';
@@ -808,7 +818,8 @@ function _ensureColorRules(sh) {
       .build());
   }
 
-  var stPairs = [[ST_DONE, GREEN], [ST_PREMIUM, YELLOW], [ST_UNDELIVERABLE, GREY]];
+  var stPairs = [[ST_DONE, GREEN], [ST_PREMIUM, YELLOW], [ST_UNDELIVERABLE, GREY],
+                 [ST_PLACED, GREEN], [ST_MANUAL, YELLOW], [ST_SILENT, GREY]];
   for (var j = 0; j < stPairs.length; j++) {
     rules.push(SpreadsheetApp.newConditionalFormatRule()
       .whenFormulaSatisfied('=$G2="' + stPairs[j][0] + '"')

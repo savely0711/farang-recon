@@ -570,5 +570,14 @@ check('повторный пересчёт ничего не меняет',
 check('ручная раскладка тоже говорит «переезжать некому»',
   vm.runInContext('resortTabs', ctx)().moved === 0);
 
+console.log('\n17. Шаги авто-диалога в «Написали?» (21.12.2026)');
+res = post({ token: 'T', action: 'mark', author: 'klim', value: 'Разместили' });
+check('«Разместили» записалось как есть', res.ok && rowsOf('klim').every((x) => x.r[6] === 'Разместили'));
+res = post({ token: 'T', action: 'mark', author: 'klim', value: 'Чепуха' });
+check('неизвестное значение по-прежнему превращается в «Да»', rowsOf('klim').every((x) => x.r[6] === 'Да'));
+post({ token: 'T', action: 'mark', author: 'klim', value: 'Молчит' });
+const st17 = get({ action: 'statuses', token: 'T' }).statuses;
+check('статус читается обратно, а не как «Нет»', st17.klim === 'Молчит', JSON.stringify(st17.klim));
+
 console.log(failed === 0 ? '\n🏁 ВСЁ ЗЕЛЁНОЕ\n' : `\n⛔ ПРОВАЛЕНО ПРОВЕРОК: ${failed}\n`);
 process.exit(failed === 0 ? 0 : 1);

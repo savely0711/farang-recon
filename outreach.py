@@ -1,4 +1,21 @@
 """
+С 21.12.2026 — АВТО-ДИАЛОГ (решения Савелия, сценарий — в dialog.py):
+  - бот не только пишет первым, но и ВЕДЁТ переписку: «актуально?» → «можно
+    разместим? бесплатно» → «готово ✅ + ссылка на карточку»; «что за сайт?» —
+    рассказывает; «нет»/продано/непонятное — шлёт Савелию уведомление и молчит;
+    молчуну через 2 дня одно напоминание, потом «Молчит»;
+  - пишет ТОЛЬКО тем, чьё объявление сейчас в каталоге сайта (номер карточки
+    даёт сайт: /api/recon action=states + ids), свежие объявления первыми
+    (3 ч … 14 дней), не трогает «отказ»/«зарегистрирован» и всех, кому уже писали;
+  - темп как у автодожима «Верни своё», но с разгоном: 3–5 мин между письмами
+    одного аккаунта, в день 15 → +10/день → до 140; бан Telegram → пауза
+    6/24/72 ч и разгон с 15 заново; окно 9–21 по Бангкоку; аккаунты по очереди;
+  - cron каждые 3 минуты (outreach_on.py), повторный запуск при живом
+    предыдущем — выход (outreach.lock); статусы шагов — в «Написали?» таблицы;
+  - прогон без сети: python3 sim_dialog.py; живой тест на себе: dialogtest.py;
+    сводка: python3 outreach.py report.
+
+РАНЬШЕ (до 21.12.2026):
 «Первое касание» — авто-отправка авторам объявлений (Направление 3, пункт 14).
 
 ЧТО ДЕЛАЕТ за один запуск:
@@ -82,20 +99,21 @@ MESSAGE_FIXED = os.environ.get("OUTREACH_MESSAGE", "").strip()
 
 def pick_message() -> str:
     return MESSAGE_FIXED + " " if MESSAGE_FIXED else random.choice(MESSAGES)
-MIN_AGE_HOURS = int(os.environ.get("OUTREACH_MIN_AGE_HOURS", "24"))
-DAILY_START = int(os.environ.get("OUTREACH_DAILY_START", "5"))    # старт прогрева
-DAILY_MAX = int(os.environ.get("OUTREACH_DAILY_MAX", "18"))       # потолок в день
-WARMUP_STEP = int(os.environ.get("OUTREACH_WARMUP_STEP", "2"))    # +N/день
+MIN_AGE_HOURS = int(os.environ.get("OUTREACH_MIN_AGE_HOURS", "3"))
+MAX_AGE_DAYS = int(os.environ.get("OUTREACH_MAX_AGE_DAYS", "14"))  # старше — скорее всего продано
+DAILY_START = int(os.environ.get("OUTREACH_DAILY_START", "15"))   # старт прогрева
+DAILY_MAX = int(os.environ.get("OUTREACH_DAILY_MAX", "140"))      # потолок в день
+WARMUP_STEP = int(os.environ.get("OUTREACH_WARMUP_STEP", "10"))   # +N/день
 PER_RUN = int(os.environ.get("OUTREACH_PER_RUN", "1"))            # макс. за 1 запуск/аккаунт
 # ── ТЕМП: минимальный «отдых» аккаунта между двумя письмами ──
 # Это главная защита от спешки. Считается по часам самого бота (файл состояния),
 # а не по расписанию cron: даже если запуски пойдут чаще или PER_RUN окажется
 # больше 1, письмо не уйдёт, пока не отдохнёт положенное.
-MIN_GAP_MIN = int(os.environ.get("OUTREACH_MIN_GAP_MIN", "25"))   # минимум минут между письмами
-GAP_JITTER_MIN = int(os.environ.get("OUTREACH_GAP_JITTER_MIN", "10"))  # случайная добавка 0..N мин
-HOURS = os.environ.get("OUTREACH_HOURS", "10-20")                 # «человеческие» часы (Бангкок)
-DELAY_MIN = int(os.environ.get("OUTREACH_DELAY_MIN", "45"))       # пауза перед письмом, сек
-DELAY_MAX = int(os.environ.get("OUTREACH_DELAY_MAX", "180"))
+MIN_GAP_MIN = int(os.environ.get("OUTREACH_MIN_GAP_MIN", "3"))   # минимум минут между письмами
+GAP_JITTER_MIN = int(os.environ.get("OUTREACH_GAP_JITTER_MIN", "2"))  # случайная добавка 0..N мин
+HOURS = os.environ.get("OUTREACH_HOURS", "9-21")                 # «человеческие» часы (Бангкок)
+DELAY_MIN = int(os.environ.get("OUTREACH_DELAY_MIN", "10"))       # пауза перед письмом, сек
+DELAY_MAX = int(os.environ.get("OUTREACH_DELAY_MAX", "40"))
 # сколько авторов пробуем за один запуск, пока одно письмо не уйдёт (глухие
 # авторы больше не съедают весь запуск)
 MAX_ATTEMPTS = int(os.environ.get("OUTREACH_MAX_ATTEMPTS", "5"))
@@ -218,7 +236,7 @@ def is_old_enough(row) -> bool:
         return False
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return datetime.now(timezone.utc) - dt >= timedelta(hours=MIN_AGE_HOURS)
+    return _now() - dt >= timedelta(hours=MIN_AGE_HOURS)
 
 
 def _cap_today(acct: dict) -> int:
@@ -320,22 +338,46 @@ def _mark_bad(contacted, author, status, reason, acct_id):
     _save_json(CONTACTED_FILE, contacted)
 
 
+# ─────────────────────── авто-диалог (21.12.2026) ───────────────────────
+import dialog as dl
+
+REMIND_HOURS = float(os.environ.get("OUTREACH_REMIND_HOURS", "48"))  # тишина до напоминания
+REPLY_PAUSE_MIN = int(os.environ.get("OUTREACH_REPLY_PAUSE_MIN", "8"))   # «печатает» перед ответом, сек
+REPLY_PAUSE_MAX = int(os.environ.get("OUTREACH_REPLY_PAUSE_MAX", "25"))
+SITE_CHECK_MAX = int(os.environ.get("OUTREACH_SITE_CHECK_MAX", "60"))  # ссылок к сайту за запуск
+LOCK_FILE = os.path.join(BASE, "outreach.lock")
+SKIP_PRESENCE = ("отказ", "зарегистрирован")  # реестр согласий: таким не пишем
+
+
+def _is_fresh(row) -> bool:
+    """Объявление не моложе MIN_AGE_HOURS и не старше MAX_AGE_DAYS."""
+    if not is_old_enough(row):
+        return False
+    iso = row.get("date") or row.get("queued_at")
+    dt = _parse_dt(iso)
+    return bool(dt) and _now() - dt <= timedelta(days=MAX_AGE_DAYS)
+
+
 # ─────────────────────── отбор кандидатов ───────────────────────
-def pick_candidates(contacted: dict, need: int, statuses: dict) -> list:
-    """Возвращает до `need` объявлений: автору ещё НЕ писали (ни бот локально, ни
-    кто-то вручную — статус «Да» в таблице), объявление >суток, один автор — не
-    чаще раза (в т.ч. в пределах запуска)."""
-    seen_contacted = set(contacted.get("authors", {}).keys())
-    # в таблице трогаем только тех, у кого «Нет»: «Да» (уже писали), «Премиум»
-    # (Савелий напишет сам) и «Не доставлено» — пропускаем
+def pick_candidates(contacted: dict, need: int, statuses: dict,
+                    dialogs: dict | None = None, consents: dict | None = None) -> list:
+    """До `need` объявлений из очереди, СВЕЖИЕ ПЕРВЫМИ: автору ещё не писали
+    (ни бот — contacted.json/dialogs.json, ни вручную — любой статус кроме «Нет»
+    в таблице), он не в «отказ»/«зарегистрирован», объявление 3 ч … 14 дней.
+    Один автор — один раз (берём его самое свежее объявление)."""
+    seen = set(contacted.get("authors", {}).keys()) | set((dialogs or {}).keys())
     written = {k for k, v in (statuses or {}).items()
                if str(v).strip() and str(v).strip() != ST_TODO}
+    blocked = {k for k, v in (consents or {}).items()
+               if str(v).strip().lower() in SKIP_PRESENCE}
     picked, used = [], set()
-    for row in outreach_queue.read_all():
+    rows = outreach_queue.read_all()
+    rows.sort(key=lambda r: str(r.get("date") or r.get("queued_at") or ""), reverse=True)
+    for row in rows:
         a = _norm_author(row.get("author"))
-        if not a or a in seen_contacted or a in used or a in written:
+        if not a or a in seen or a in used or a in written or a in blocked:
             continue
-        if not is_old_enough(row):
+        if not row.get("link") or not _is_fresh(row):
             continue
         used.add(a)
         picked.append(row)
@@ -344,14 +386,167 @@ def pick_candidates(contacted: dict, need: int, statuses: dict) -> list:
     return picked
 
 
-# ─────────────────────── отправка ───────────────────────
-async def send_all():
-    from telethon import TelegramClient
-    from telethon.errors import FloodWaitError, PeerFloodError
-    from telethon.sessions import StringSession
+def live_on_site(site, rows: list) -> list:
+    """Оставляет только объявления, которые сейчас В КАТАЛОГЕ сайта, и
+    добавляет им listing_id (для ссылки на карточку). Сайт не ответил или
+    старая версия без номеров — пусто: без карточки первыми не пишем."""
+    if not rows:
+        return []
+    data = site.ask({"action": "states", "links": [r["link"] for r in rows], "ids": True})
+    if not data:
+        return []
+    states, ids = data.get("states") or {}, data.get("ids")
+    if ids is None:
+        _log("⚠ сайт не отдал номера объявлений (нужна новая версия сайта) — "
+             "первые письма пропускаю")
+        return []
+    out = []
+    for r in rows:
+        if states.get(r["link"]) == "catalog" and ids.get(r["link"]):
+            out.append({**r, "listing_id": ids[r["link"]]})
+    return out
 
-    api_id = int(os.environ["TG_API_ID"])
-    api_hash = os.environ["TG_API_HASH"]
+
+# ─────────────────────── отправка ───────────────────────
+def _bkk_today() -> str:
+    return datetime.now(BKK).strftime("%Y-%m-%d")
+
+
+async def _say(client, entity, dlg: dict, text: str):
+    """Отправить сообщение в диалоге и запомнить, что это написал бот."""
+    msg = await client.send_message(entity, text)
+    mid = getattr(msg, "id", 0) or 0
+    dlg.setdefault("bot_ids", []).append(mid)
+    dlg["last_seen_id"] = max(int(dlg.get("last_seen_id") or 0), mid)
+    dlg["last_out_at"] = _now().isoformat()
+    dlg.setdefault("history", []).append({"who": "bot", "text": text[:300],
+                                          "at": _now().isoformat()})
+    return msg
+
+
+def _ban_pause(acct: dict) -> tuple:
+    """Telegram ограничил аккаунт: пауза по ступеням 6/24/72 ч + разгон заново."""
+    streak, restarted = peerflood_streak(acct)
+    acct["peerflood_streak"] = streak
+    hours = PF_STEPS_HOURS[min(streak, len(PF_STEPS_HOURS)) - 1]
+    until = _now() + timedelta(hours=hours)
+    acct["paused_until"] = until.isoformat()
+    acct["pf_pause_end"] = until.isoformat()
+    acct["started"] = _bkk_today()  # дневной лимит снова с DAILY_START
+    return streak, hours, until, restarted
+
+
+async def handle_replies(client, acct_id: str, acct: dict, dialogs: dict, peers: dict,
+                         sheet, only_test: bool = False, ai_call=None) -> int:
+    """Читает ответы в чатах этого аккаунта и ведёт диалог по сценарию."""
+    from telethon.errors import FloodWaitError, PeerFloodError
+    handled = 0
+    for author, dlg in list(dialogs.items()):
+        if dlg.get("account") != acct_id or dlg.get("stage") not in dl.ACTIVE:
+            continue
+        if only_test and not dlg.get("test"):
+            continue
+        entity = peer_from_cache(peers, author)
+        try:
+            if entity is None:
+                entity = await client.get_entity(author)
+                peer_to_cache(peers, author, entity)
+            msgs = await client.get_messages(entity, limit=30,
+                                             min_id=int(dlg.get("last_seen_id") or 0))
+        except Exception as e:  # noqa: BLE001
+            _log(f"  ⚠ @{author}: не прочитал чат ({type(e).__name__}: {e})")
+            continue
+        msgs = sorted(msgs or [], key=lambda m: m.id)
+        if not msgs:
+            continue
+        dlg["last_seen_id"] = max(int(dlg.get("last_seen_id") or 0), msgs[-1].id)
+        bot_ids = set(dlg.get("bot_ids") or [])
+        human_out = [m for m in msgs if getattr(m, "out", False) and m.id not in bot_ids]
+        incoming = [m for m in msgs if not getattr(m, "out", False)]
+        if human_out:
+            # в чат написал человек с этого аккаунта — дальше ведёт он
+            dlg["stage"] = dl.MANUAL
+            if sheet:
+                sheet.mark_written(author, dl.ST_MANUAL)
+            _log(f"  ✋ @{author}: в чат написали вручную — бот вышел из диалога")
+            continue
+        if not incoming:
+            continue
+        texts = [(m.message or "").strip() or "[вложение без текста]" for m in incoming]
+        dlg["got_reply"] = True
+        for t in texts:
+            dlg.setdefault("history", []).append({"who": "them", "text": t[:300],
+                                                  "at": _now().isoformat()})
+        intent = dl.ai_intent(dlg["stage"], texts, call=ai_call)
+        was = dlg["stage"]
+        act = dl.decide(dlg, intent)
+        _log(f"  💬 @{author} [{was}] «{' / '.join(texts)[:120]}» → {intent} → {act['stage']}")
+        try:
+            try:
+                await client.send_read_acknowledge(entity)
+            except Exception:  # noqa: BLE001
+                pass
+            for text in act["send"]:
+                await asyncio.sleep(random.randint(REPLY_PAUSE_MIN, REPLY_PAUSE_MAX))
+                await _say(client, entity, dlg, text)
+        except FloodWaitError as e:
+            _log(f"  ⏳ @{author}: FloodWait {e.seconds}с — отвечу в следующий запуск")
+            dlg["stage"] = was
+            dlg["last_seen_id"] = incoming[0].id - 1  # перечитать этот ответ снова
+            break
+        except PeerFloodError:
+            streak, hours, until, _ = _ban_pause(acct)
+            _log(f"  🚫 аккаунт {acct_id}: PeerFlood при ответе — пауза {hours} ч")
+            dlg["stage"] = was
+            dlg["last_seen_id"] = incoming[0].id - 1
+            break
+        except Exception as e:  # noqa: BLE001
+            _log(f"  ⚠ @{author}: ответ не ушёл ({type(e).__name__}: {e}) — отдаю Савелию")
+            act.update(stage=dl.MANUAL, status=dl.ST_MANUAL, notify=True,
+                       reason=f"бот не смог ответить: {type(e).__name__}")
+        dlg["stage"] = act["stage"]
+        dlg["intent"] = intent
+        handled += 1
+        if sheet and act["status"]:
+            sheet.mark_written(author, act["status"])
+        if sheet and act["stage"] == dl.DONE and was != dl.DONE:
+            try:
+                sheet.set_consent(author, "согласен", "ответил «да» боту рассылки")
+            except Exception:  # noqa: BLE001
+                pass
+        if act["notify"]:
+            me = await client.get_me()
+            await notify(client, (
+                f"🙋 Нужен ваш ответ: @{author} ({act['reason']}).\n"
+                f"Написал(а): «{' / '.join(texts)[:400]}»\n"
+                f"Переписка в аккаунте @{getattr(me, 'username', '') or acct_id}.\n"
+                f"Пост: {dlg.get('link')}\n"
+                f"Карточка: {dl.listing_url(dlg.get('listing_id'))}"))
+    return handled
+
+
+async def first_message(client, acct_id, acct, entity, author, row, dialogs, contacted,
+                        sheet, test=False) -> dict:
+    """Первое письмо «актуально?» и заведение диалога."""
+    dlg = dl.new_dialog(acct_id, row["link"], row.get("listing_id"), _now(), test=test)
+    await _say(client, entity, dlg, pick_message() + row["link"])
+    dialogs[author] = dlg
+    dl.save(dialogs)
+    contacted["authors"][author] = {
+        "status": "sent", "at": _now().isoformat(), "account": acct_id,
+        "link": row["link"],
+    }
+    _save_json(CONTACTED_FILE, contacted)
+    if sheet:
+        sheet.mark_written(author, dl.ST_ASKED)
+    return dlg
+
+
+async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
+    """Один запуск: (1) ответы во всех чатах, (2) напоминания, (3) новые письма.
+    ai_call / client_factory / site / sheet — подмены для прогона без сети."""
+    from telethon.errors import FloodWaitError, PeerFloodError
+
     sessions = _sessions()
     if not sessions:
         _log("⚠ нет ни одной сессии отправки (TG_SEND_SESSION_1..) — выходим")
@@ -359,132 +554,162 @@ async def send_all():
 
     state = _load_json(STATE_FILE, {"accounts": {}})
     contacted = _load_json(CONTACTED_FILE, {"authors": {}})
+    contacted.setdefault("authors", {})
     peers = _load_json(PEERS_FILE, {})
+    dialogs = dl.load()
     accounts = state.setdefault("accounts", {})
     total_sent = 0
 
-    # Источник правды «кому уже писали» — таблица CRM (её ведут и бот, и агенты
-    # вручную). Читаем статусы ДО отправки; contacted.json остаётся локальным
-    # бэкапом (недоставучие + наши отправки — на случай, если таблица недоступна).
-    sheet = None
-    statuses = {}
-    if os.environ.get("SHEET_WEBHOOK_URL"):
+    # таблица — источник правды «кому уже писали»; не прочиталась → новых не пишем
+    statuses, consents, can_cold = {}, {}, True
+    if sheet is None and os.environ.get("SHEET_WEBHOOK_URL"):
         from sheets import Sheet
         sheet = Sheet()
+    if sheet is not None:
         statuses = sheet.read_statuses()
-        if statuses is None:
-            _log("⚠ не смог прочитать статусы CRM — пропускаю запуск, чтобы никого "
-                 "не написать дважды (повторим в следующий запуск)")
-            return
+        consents = sheet.read_consents()
+        if statuses is None or consents is None:
+            _log("⚠ таблица не прочиталась — сегодня только ответы, новых писем не шлю")
+            statuses, consents, can_cold = statuses or {}, consents or {}, False
+    if site is None:
+        from syncsite import Site
+        site = Site()
+        if not site.ready:
+            _log("⚠ нет SITE_API_URL/RECON_API_TOKEN — новых писем не шлю")
+            can_cold = False
+
+    # кандидаты на первое письмо — один раз на запуск, общие для аккаунтов
+    cands = []
+    if can_cold:
+        raw = pick_candidates(contacted, SITE_CHECK_MAX, statuses, dialogs, consents)
+        cands = live_on_site(site, raw)
+        _log(f"· свежих авторов в очереди: {len(raw)}, из них объявление в каталоге: {len(cands)}")
+
+    if client_factory is None:
+        from telethon.sessions import StringSession
+        from tgclient import tg_client
+        api_id = int(os.environ["TG_API_ID"])
+        api_hash = os.environ["TG_API_HASH"]
+        client_factory = lambda s: tg_client(StringSession(s), api_id, api_hash)  # noqa: E731
 
     for acct_id, session_str in sessions.items():
         acct = accounts.setdefault(acct_id, {})
         _refresh_day(acct)
-
-        # аккаунт на паузе после ограничения TG?
-        pu = acct.get("paused_until")
-        if pu:
-            try:
-                if datetime.now(timezone.utc) < datetime.fromisoformat(pu):
-                    _log(f"⏸ аккаунт {acct_id} на паузе до {pu} — пропускаю")
-                    continue
-            except ValueError:
-                pass
-            acct["paused_until"] = None
-
-        # темп: с прошлого письма должно пройти не меньше MIN_GAP_MIN минут
-        left = gap_left_min(acct)
-        if left:
-            _log(f"⏱ аккаунт {acct_id}: после прошлого письма отдыхает ещё {left} мин "
-                 f"(минимум {MIN_GAP_MIN} мин между письмами) — пропускаю")
-            continue
-
-        cap = _cap_today(acct)
-        remaining = min(PER_RUN, cap - acct.get("sent_today", 0))
-        if remaining <= 0:
-            _log(f"✓ аккаунт {acct_id}: дневной лимит {cap} исчерпан ({acct.get('sent_today',0)})")
-            continue
-
-        # берём с запасом: глухие авторы не должны съедать весь запуск
-        cands = pick_candidates(contacted, remaining + MAX_ATTEMPTS, statuses)
-        if not cands:
-            _log(f"· аккаунт {acct_id}: подходящих авторов сейчас нет")
-            continue
-
-        client = TelegramClient(StringSession(session_str), api_id, api_hash)
+        client = client_factory(session_str)
         try:
             await client.connect()
             if not await client.is_user_authorized():
                 _log(f"⚠ аккаунт {acct_id}: сессия не залогинена — пропускаю")
                 continue
-            me = await client.get_me()
-            _log(f"🔑 аккаунт {acct_id} = @{getattr(me,'username',None) or me.first_name}; "
-                 f"лимит сегодня {cap}, отправлено {acct.get('sent_today',0)}")
 
-            fails = state.setdefault("fails", {})
-            sent_here = 0
+            # 1. ответы — всегда, даже если аккаунт на паузе по первым письмам
+            n = await handle_replies(client, acct_id, acct, dialogs, peers, sheet,
+                                     ai_call=ai_call)
+            dl.save(dialogs)
+            if n:
+                _log(f"💬 аккаунт {acct_id}: обработано ответов {n}")
+
+            # 2–3. писать первыми можно?
+            pu = _parse_dt(acct.get("paused_until"))
+            if pu and _now() < pu:
+                _log(f"⏸ аккаунт {acct_id} на паузе до {pu.isoformat()} — первым не пишу")
+                continue
+            acct["paused_until"] = None
+            left = gap_left_min(acct)
+            if left:
+                _log(f"⏱ аккаунт {acct_id}: следующее письмо через {left} мин")
+                continue
+            cap = _cap_today(acct)
+            if acct.get("sent_today", 0) >= cap:
+                _log(f"✓ аккаунт {acct_id}: дневной лимит {cap} исчерпан")
+                continue
+
+            # 2. напоминания молчунам (их писем — в общий лимит и темп)
+            job = None
+            for author, dlg in dialogs.items():
+                if dlg.get("account") != acct_id:
+                    continue
+                due = dl.due_reminder(dlg, _now(), REMIND_HOURS)
+                if due == "silent":
+                    dlg["stage"] = dl.SILENT
+                    if sheet:
+                        sheet.mark_written(author, dl.ST_SILENT)
+                    _log(f"  · @{author}: молчит и после напоминания — «{dl.ST_SILENT}»")
+                elif due == "remind" and job is None:
+                    job = ("remind", author, dlg)
+            dl.save(dialogs)
+
+            # 3. иначе — новое первое письмо
             attempts = 0
-            for row in cands:
-                if sent_here >= remaining or attempts >= MAX_ATTEMPTS:
+            fails = state.setdefault("fails", {})
+            while True:
+                if job is None:
+                    while cands and attempts < MAX_ATTEMPTS:
+                        row = cands.pop(0)
+                        a = _norm_author(row["author"])
+                        if a in dialogs or a in contacted["authors"]:
+                            continue
+                        job = ("first", a, row)
+                        break
+                if job is None:
                     break
-                author = _norm_author(row["author"])
-                link = row["link"]
+                kind, author, payload = job
+                job = None
                 attempts += 1
-                # перед первым письмом — «человеческая» пауза; после отказа
-                # (никто ничего не получил) достаточно короткой
-                if attempts == 1:
-                    await asyncio.sleep(random.randint(DELAY_MIN, DELAY_MAX))
-                else:
-                    await asyncio.sleep(random.randint(RETRY_DELAY_MIN, RETRY_DELAY_MAX))
+                await asyncio.sleep(random.randint(DELAY_MIN, DELAY_MAX) if attempts == 1
+                                    else random.randint(RETRY_DELAY_MIN, RETRY_DELAY_MAX))
                 try:
                     entity = peer_from_cache(peers, author)
                     if entity is None:
                         entity = await client.get_entity(author)
                         peer_to_cache(peers, author, entity)
-                    await client.send_message(entity, pick_message() + link)
+                    if kind == "remind":
+                        await _say(client, entity, payload, random.choice(dl.REMIND_TEXTS))
+                        payload["reminded"] = True
+                        dl.save(dialogs)
+                        if sheet:
+                            sheet.mark_written(author, dl.ST_REMINDED)
+                        _log(f"  🔁 @{author} ← напоминание, аккаунт {acct_id}")
+                    else:
+                        await first_message(client, acct_id, acct, entity, author, payload,
+                                            dialogs, contacted, sheet)
+                        _log(f"  ✉ @{author} ← аккаунт {acct_id}  {payload['link']}")
                 except FloodWaitError as e:
-                    until = datetime.now(timezone.utc) + timedelta(seconds=e.seconds + 30)
+                    until = _now() + timedelta(seconds=e.seconds + 30)
                     acct["paused_until"] = until.isoformat()
                     _log(f"⏳ аккаунт {acct_id}: FloodWait {e.seconds}с — пауза до {until.isoformat()}")
                     if e.seconds >= 600:
                         await notify(client, (
-                            "⏳ Фаранг-рассылка: Telegram просит подождать "
-                            f"{round(e.seconds / 3600, 1)} ч. Отправка приостановлена "
-                            f"до {until.astimezone(BKK).strftime('%d.%m %H:%M')} по Бангкоку."))
+                            f"⏳ Фаранг-рассылка: Telegram просит подождать "
+                            f"{round(e.seconds / 3600, 1)} ч (аккаунт {acct_id})."))
                     break
                 except PeerFloodError:
-                    streak, restarted = peerflood_streak(acct)
-                    acct["peerflood_streak"] = streak
-                    hours = PF_STEPS_HOURS[min(streak, len(PF_STEPS_HOURS)) - 1]
-                    until = datetime.now(timezone.utc) + timedelta(hours=hours)
-                    acct["paused_until"] = until.isoformat()
-                    acct["pf_pause_end"] = until.isoformat()  # от этой точки считаем «подряд»
-                    if restarted:
-                        _log(f"   (с прошлой блокировки прошло больше {PF_RESET_HOURS} ч "
-                             "спокойной работы — считаю заново с первой)")
-                    _log(f"🚫 аккаунт {acct_id}: PeerFlood (TG ограничил рассылку), "
-                         f"подряд {streak}-й раз — пауза {hours} ч, до {until.isoformat()}")
+                    streak, hours, until, restarted = _ban_pause(acct)
+                    _log(f"🚫 аккаунт {acct_id}: PeerFlood, подряд {streak}-й раз — пауза "
+                         f"{hours} ч, разгон с {DAILY_START}/день заново")
                     await notify(client, (
-                        "⚠️ Фаранг-рассылка встала: Telegram ограничил отправку "
-                        f"сообщений незнакомым (PeerFlood), подряд {streak}-й раз.\n"
-                        f"Пауза {hours} ч — до {until.astimezone(BKK).strftime('%d.%m %H:%M')} "
-                        "по Бангкоку, дальше попробую снова сам."))
+                        f"⚠️ Фаранг-рассылка: Telegram ограничил аккаунт {acct_id} "
+                        f"(сообщения незнакомым), подряд {streak}-й раз.\nПауза {hours} ч — до "
+                        f"{until.astimezone(BKK).strftime('%d.%m %H:%M')} по Бангкоку; потом "
+                        f"начну снова с {DAILY_START} писем в день. Ответы в начатых "
+                        "диалогах продолжаю."))
                     break
                 except Exception as e:  # noqa: BLE001
-                    kind = classify_error(e)
+                    ek = classify_error(e)
                     reason = f"{type(e).__name__}: {e}"
-                    if kind == "premium":
+                    if kind == "remind":
+                        payload["reminded"] = True  # второй раз не пробуем
+                        _log(f"  ⚠ @{author}: напоминание не ушло ({reason})")
+                    elif ek == "premium":
                         _mark_bad(contacted, author, "premium", reason, acct_id)
                         if sheet:
                             sheet.mark_written(author, ST_PREMIUM)
-                        _log(f"  ⭐ @{author}: принимает письма только от Premium — "
-                             f"пометил «{ST_PREMIUM}», пишет Савелий сам")
-                    elif kind == "permanent":
+                        _log(f"  ⭐ @{author}: пишут только Premium — «{ST_PREMIUM}»")
+                    elif ek == "permanent":
                         _mark_bad(contacted, author, "undeliverable", reason, acct_id)
                         if sheet:
                             sheet.mark_written(author, ST_UNDELIVERABLE)
-                        _log(f"  ↷ @{author}: написать не выйдет ({type(e).__name__}) — "
-                             f"пометил «{ST_UNDELIVERABLE}»")
+                        _log(f"  ↷ @{author}: написать не выйдет ({type(e).__name__})")
                     else:
                         n = fails.get(author, 0) + 1
                         fails[author] = n
@@ -493,95 +718,95 @@ async def send_all():
                             _mark_bad(contacted, author, "undeliverable", reason, acct_id)
                             if sheet:
                                 sheet.mark_written(author, ST_UNDELIVERABLE)
-                            _log(f"  ↷ @{author}: {n} сбоя подряд ({type(e).__name__}) — "
-                                 f"пометил «{ST_UNDELIVERABLE}»")
-                        else:
-                            _log(f"  ↻ @{author}: временный сбой ({type(e).__name__}: {e}) — "
-                                 f"попробую ещё (попытка {n} из {FAIL_LIMIT})")
-                        _save_json(STATE_FILE, state)
+                        _log(f"  ↻ @{author}: сбой ({reason}), попытка {n} из {FAIL_LIMIT}")
+                    _save_json(STATE_FILE, state)
                     continue
-
                 # успех
                 fails.pop(author, None)
-                acct["peerflood_streak"] = 0  # цепочка блокировок прервана
+                acct["peerflood_streak"] = 0
                 acct["pf_pause_end"] = None
-                contacted["authors"][author] = {
-                    "status": "sent", "at": datetime.now(timezone.utc).isoformat(),
-                    "account": acct_id, "link": link,
-                }
-                _save_json(CONTACTED_FILE, contacted)
-                if sheet:
-                    sheet.mark_written(author)  # «Написали?»=Да в CRM (для агентов)
                 acct["sent_today"] = acct.get("sent_today", 0) + 1
                 acct["total"] = acct.get("total", 0) + 1
-                sent_here += 1
                 total_sent += 1
                 wait = set_next_allowed(acct)
                 _save_json(STATE_FILE, state)
-                _log(f"  ✉ @{author} ← аккаунт {acct_id}  {link}")
-                if MIN_GAP_MIN > 0:
-                    # темп: следующее письмо с этого аккаунта — не раньше чем через
-                    # wait минут, поэтому запуск для него на этом и заканчивается
-                    _log(f"  ⏱ аккаунт {acct_id}: следующее письмо не раньше чем через {wait} мин")
-                    break
+                _log(f"  ⏱ аккаунт {acct_id}: сегодня {acct['sent_today']} из {cap}, "
+                     f"следующее не раньше чем через {wait} мин")
+                break
         finally:
             await client.disconnect()
+            dl.save(dialogs)
             _save_json(STATE_FILE, state)
 
-    _log(f"🏁 запуск завершён; отправлено за этот запуск: {total_sent}")
+    _log(f"🏁 запуск завершён; первых писем и напоминаний: {total_sent}")
 
 
-# ─────────────────────── тестовый показ (без отправки) ───────────────────────
+# ─────────────────────── отчёт и тестовый показ ───────────────────────
+def report() -> None:
+    dialogs = dl.load()
+    by = {}
+    for d in dialogs.values():
+        by[d.get("stage")] = by.get(d.get("stage"), 0) + 1
+    names = {dl.ASKED_ACTUAL: "спросили «актуально?»", dl.ASKED_PLACE: "спросили «разместим?»",
+             dl.DONE: "разместили", dl.MANUAL: "переданы вам", dl.SILENT: "молчат"}
+    print(f"Диалогов всего: {len(dialogs)}")
+    for k, v in names.items():
+        print(f"  {v}: {by.get(k, 0)}")
+    state = _load_json(STATE_FILE, {"accounts": {}})
+    for aid, a in state.get("accounts", {}).items():
+        a2 = dict(a)
+        _refresh_day(a2)
+        print(f"  аккаунт {aid}: сегодня {a2.get('sent_today', 0)} из {_cap_today(a2)}, "
+              f"всего {a2.get('total', 0)}, пауза до {a2.get('paused_until') or '—'}")
+
+
 def dry_preview():
     contacted = _load_json(CONTACTED_FILE, {"authors": {}})
-    state = _load_json(STATE_FILE, {"accounts": {}})
-    sessions = _sessions() or {"1": "(нет сессии)"}
-    statuses = {}
+    dialogs = dl.load()
+    statuses, consents = {}, {}
     if os.environ.get("SHEET_WEBHOOK_URL"):
         from sheets import Sheet
-        statuses = Sheet().read_statuses() or {}
-    print("🧪 ТЕСТ (OUTREACH_DRY): никому не пишу, только показываю план.\n")
-    for acct_id in sessions:
-        acct = state.get("accounts", {}).get(acct_id, {})
-        acct_copy = dict(acct)
-        _refresh_day(acct_copy)
-        cap = _cap_today(acct_copy)
-        remaining = min(PER_RUN, cap - acct_copy.get("sent_today", 0))
-        cands = pick_candidates(contacted, max(0, remaining), statuses)
-        print(f"— аккаунт {acct_id}: лимит сегодня {cap}, "
-              f"отправлено {acct_copy.get('sent_today',0)}, за запуск ещё {max(0,remaining)}")
-        left = gap_left_min(acct_copy)
-        print(f"    темп: минимум {MIN_GAP_MIN} мин между письмами (+до {GAP_JITTER_MIN} мин "
-              f"случайно); " + (f"сейчас отдыхает ещё {left} мин" if left else "можно слать"))
-        pu = acct_copy.get("paused_until")
-        if pu:
-            print(f"    пауза после блокировки: до {pu} "
-                  f"(подряд {acct_copy.get('peerflood_streak', 0)}-я)")
-        for row in cands:
-            print(f"    → @{_norm_author(row['author'])}  {row['link']}")
-    if MESSAGE_FIXED:
-        print(f"\nТекст (задан в .env): «{MESSAGE_FIXED} <ссылка>»")
-    else:
-        print("\nВарианты текста (берётся случайный):")
-        for m in MESSAGES:
-            print(f"    • «{m}<ссылка>»")
-    print(f"Часы отправки (Бангкок): {HOURS}; сейчас в окне: {within_hours()}")
-    print(f"Предупреждения о блокировке: {NOTIFY_TO or '(ник не задан — не шлю)'}")
+        s = Sheet()
+        statuses, consents = s.read_statuses() or {}, s.read_consents() or {}
+    print("🧪 ТЕСТ: никому не пишу, только показываю план.\n")
+    raw = pick_candidates(contacted, SITE_CHECK_MAX, statuses, dialogs, consents)
+    from syncsite import Site
+    site = Site()
+    live = live_on_site(site, raw) if site.ready else []
+    print(f"Свежих авторов в очереди: {len(raw)}; объявление в каталоге: {len(live)}")
+    for r in live[:15]:
+        print(f"  → @{_norm_author(r['author'])}  {r['link']}  → {dl.listing_url(r['listing_id'])}")
+    print(f"\nАккаунтов: {len(_sessions())}; часы (Бангкок): {HOURS}; сейчас в окне: {within_hours()}")
+    print(f"Темп: {MIN_GAP_MIN}–{MIN_GAP_MIN + GAP_JITTER_MIN} мин между письмами; в день "
+          f"{DAILY_START} → +{WARMUP_STEP}/день → до {DAILY_MAX} на аккаунт")
+    print(f"Уведомления Савелию: {NOTIFY_TO or '(ник не задан!)'}\n")
+    report()
 
 
 def main():
-    dry = DRY or (len(sys.argv) > 1 and sys.argv[1].lower() == "dry")
-    if not ENABLED and not dry:
-        print("Отправка ВЫКЛЮЧЕНА. Включить: OUTREACH_ENABLED=1 в .env "
-              "(или разовый тест: python3 outreach.py dry).")
+    arg = sys.argv[1].lower() if len(sys.argv) > 1 else ""
+    if arg == "report":
+        report()
         return
+    dry = DRY or arg == "dry"
     if dry:
         dry_preview()
         return
-    if not within_hours():
-        print(f"Сейчас вне рабочих часов ({HOURS}, Бангкок) — ничего не шлю.")
+    if not ENABLED:
+        print("Отправка ВЫКЛЮЧЕНА. Включить: python3 sendon.py "
+              "(тест без отправки: python3 outreach.py dry).")
         return
-    asyncio.run(send_all())
+    if not within_hours():
+        print(f"Сейчас вне рабочих часов ({HOURS}, Бангкок) — ничего не делаю.")
+        return
+    import fcntl
+    with open(LOCK_FILE, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("Прошлый запуск ещё идёт — выхожу.")
+            return
+        asyncio.run(send_all())
 
 
 if __name__ == "__main__":

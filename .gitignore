@@ -16,3 +16,8 @@ contacted.json
 outreach_state.json
 outreach.log
 peers.json
+
+# авто-диалог (21.12.2026)
+dialogs.json
+dialogs.json.tmp
+outreach.lock
