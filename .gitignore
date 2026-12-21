@@ -21,3 +21,5 @@ peers.json
 dialogs.json
 dialogs.json.tmp
 outreach.lock
+
+env.before.pace
