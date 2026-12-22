@@ -197,6 +197,9 @@ class FakeSite:
                 return None
             return {"ok": True, "settings": self.settings, "examples": self.examples,
                     "commands": [c for c in self.cmds if c["id"] not in self.done]}
+        if payload["action"] == "author_cards":
+            return {"ok": True, "cards": {n.lower(): {"link": "https://t.me/bara/orig", "id": "id-orig"}
+                                          for n in payload["nicks"] if n == "Re_Poster"}}
         if payload["action"] == "registered":
             return {"ok": True, "registered": [n for n in payload["nicks"] if n in self.members]}
         assert payload.get("ids") is True
@@ -495,9 +498,12 @@ SITE.settings["cold_on"] = False
 for i in range(330):
     q(f"mass{i}", f"m{i}", 5 + i * 0.5)
 SITE.members |= {"mass0", "mass7"}
+q("Re_Poster", "review", 9)
 tick(6); run()
 names = {x["author"] for x in SITE.info["queue"]}
 check(SITE.info["queue_total"] >= 328 and {"mass1", "mass329"} <= names, "в очереди все, а не первые 60")
+check(next(x for x in SITE.info["queue"] if x["author"] == "re_poster")["listing_id"] == "id-orig",
+      "свежий пост — повтор: взята карточка по раннему посту")
 check(not names & {"mass0", "mass7", "member_mia"}, "зарегистрированных в очереди нет")
 check(SITE.info["queue_counts"]["registered"] >= 3, "сколько исключили — видно")
 SITE.members.add("mass1"); SITE.settings["cold_on"] = True

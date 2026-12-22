@@ -41,6 +41,17 @@ def outcomes() -> dict:
     return out
 
 
+def short(why: str) -> str:
+    """Причина без подробностей, чтобы одинаковые складывались."""
+    if why.startswith("в ручную очередь"):
+        return "ушло в ручную очередь, сейчас на сайте нет (удалено при разборе)"
+    if why.startswith("ИИ не ответил"):
+        return "ИИ не смог разобрать пост"
+    if why.startswith("опубликовано"):
+        return "было опубликовано, сейчас на сайте нет (удалено)"
+    return re.sub(r"\d+", "N", why)
+
+
 def main():
     site, sheet = Site(), Sheet()
     statuses, consents = sheet.read_statuses() or {}, sheet.read_consents() or {}
@@ -71,8 +82,11 @@ def main():
     for st in ("review", "off", "gone"):
         mine = [v for v in best.values() if v[0] == st]
         print(f"\n{NAME[st]}: {len(mine)}")
-        for why, n in Counter(re.sub(r"\d+", "N", v[2]) for v in mine).most_common(12):
+        for why, n in Counter(short(v[2]) for v in mine).most_common():
             print(f"  {n}  {why}")
+    print("\nПримеры «не объявление»:")
+    print("  " + "  ".join(v[1].replace("https://t.me/", "") for v in best.values()
+                         if "не объявление" in v[2]))
 
 
 if __name__ == "__main__":

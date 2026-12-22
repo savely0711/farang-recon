@@ -351,7 +351,7 @@ import dialog as dl
 REMIND_HOURS = float(os.environ.get("OUTREACH_REMIND_HOURS", "48"))  # тишина до напоминания
 REPLY_PAUSE_MIN = int(os.environ.get("OUTREACH_REPLY_PAUSE_MIN", "8"))   # «печатает» перед ответом, сек
 REPLY_PAUSE_MAX = int(os.environ.get("OUTREACH_REPLY_PAUSE_MAX", "25"))
-QUEUE_V = 2  # поднять, если изменились правила отбора: очередь пересоберётся сразу
+QUEUE_V = 3  # поднять, если изменились правила отбора: очередь пересоберётся сразу
 PANEL_QUEUE = 500  # сколько человек из очереди показываем в панели
 LOCK_FILE = os.path.join(BASE, "outreach.lock")
 SKIP_PRESENCE = ("отказ", "зарегистрирован")  # реестр согласий: таким не пишем
@@ -428,6 +428,20 @@ def build_queue(site, contacted: dict, statuses: dict, dialogs: dict | None = No
             used.add(a)
             queue.append({"author": a, "link": r["link"], "listing_id": r["listing_id"],
                           "date": r.get("date")})
+    # Свежий пост — повтор: карточка привязана к более раннему посту человека.
+    # Тогда и спрашиваем про тот пост, по которому карточка сделана.
+    left = sorted({r["author"].lstrip("@").strip() for r in rows
+                   if _norm_author(r["author"]) in ok - used})
+    for part in _chunks(left, 400):
+        data = site.ask({"action": "author_cards", "nicks": part})
+        for nick, card in ((data or {}).get("cards") or {}).items():
+            a = _norm_author(nick)
+            if a in ok and a not in used:
+                used.add(a)
+                date = next((r.get("date") for r in rows if _norm_author(r["author"]) == a), None)
+                queue.append({"author": a, "link": card["link"], "listing_id": card["id"],
+                              "date": date})
+    queue.sort(key=lambda q: str(q.get("date") or ""), reverse=True)
     return queue, {"authors": len(authors), "registered": len(registered),
                    "written": len(skip_written), "blocked": len(skip_blocked),
                    "no_card": len(ok - used), "queue": len(queue)}
