@@ -130,6 +130,18 @@ class FakeClient:
         ms = [m for m in W.chats.get((self.acct, nick), []) if m.id > min_id]
         return list(reversed(ms))[:limit]
 
+    async def get_dialogs(self, limit=200):
+        class D:
+            is_user = True
+        out = []
+        for (acct, nick), ms in W.chats.items():
+            if acct == self.acct and ms:
+                d = D()
+                d.id, d.message = W.uid(nick), ms[-1]
+                out.append(d)
+        W.dialog_calls = getattr(W, "dialog_calls", 0) + 1
+        return out
+
     async def send_read_acknowledge(self, ent):
         return None
 
@@ -158,8 +170,32 @@ class FakeSheet:
 class FakeSite:
     def __init__(self):
         self.review = {"https://t.me/bara/review"}
+        self.settings = {"cold_on": True, "auto_on": True, "paused_accounts": [], "texts": {}}
+        self.dialogs, self.messages, self.cmds, self.done = {}, {}, [], {}
+        self.examples, self.info, self.down, self.lose_answer = [], None, False, False
+
+    def cmd(self, kind, author, payload=""):
+        c = {"id": len(self.cmds) + 1, "kind": kind, "author": author, "payload": payload}
+        self.cmds.append(c)
+        return c["id"]
 
     def ask(self, payload):
+        if self.down:
+            return None
+        if payload["action"] == "outreach_sync":
+            json.dumps(payload)  # всё должно ложиться в JSON
+            for d in payload["dialogs"]:
+                self.dialogs[d["author"]] = d
+            for m in payload["messages"]:
+                assert m["uid"] not in self.messages or self.lose_answer, "повтор " + m["uid"]
+                self.messages[m["uid"]] = m
+            for r in payload["results"]:
+                self.done[r["id"]] = r
+            self.info = payload.get("info") or self.info
+            if self.lose_answer:
+                return None
+            return {"ok": True, "settings": self.settings, "examples": self.examples,
+                    "commands": [c for c in self.cmds if c["id"] not in self.done]}
         assert payload.get("ids") is True
         st, ids = {}, {}
         for link in payload["links"]:
@@ -174,25 +210,33 @@ class FakeSite:
 SHEET, SITE = FakeSheet(), FakeSite()
 
 
+AI_CALLS = []
+
+
 def ai(system, user):
     import re
-    t = user.split("Ответ продавца:", 1)[1].lower()
+    AI_CALLS.append(user)
+    t = user.rsplit("Ответ продавца:", 1)[1].lower()
     w = set(re.findall(r"[а-яёa-z]+", t))
+    def out(intent, conf=0.95):
+        return json.dumps({"intent": intent, "confidence": conf})
     if "сайт" in t or "кто вы" in t:
-        return '{"intent":"what_site"}'
+        return out("what_site")
     if "продан" in t:
-        return '{"intent":"sold"}'
+        return out("sold")
+    if "наверное" in t:
+        return out("yes", 0.5)
     if "нет" in w:
-        return '{"intent":"no"}'
+        return out("no")
     if "спасибо" in t:
-        return '{"intent":"thanks"}'
+        return out("thanks")
     if w & {"да", "актуально", "давайте"}:
-        return '{"intent":"yes"}'
-    return '{"intent":"other"}'
+        return out("yes")
+    return out("other", 0.4)
 
 
-def run():
-    asyncio.run(ob.send_all(ai_call=ai, client_factory=FakeClient, site=SITE, sheet=SHEET))
+def run(**kw):
+    asyncio.run(ob.send_all(ai_call=ai, client_factory=FakeClient, site=SITE, sheet=SHEET, **kw))
 
 
 def tick(minutes):
@@ -229,12 +273,15 @@ W.privacy.add("closed_cleo")
 print("1) Первые письма: свежие первыми, по аккаунтам поровну, темп")
 run()
 d = dl.load()
-check(set(d) == {"yes_yan", "closed_cleo"} or len(d) == 2, f"за первый запуск 2 письма: {sorted(d)}")
+sent = {a: v for a, v in d.items() if v["stage"] != dl.FAILED}
+check(len(sent) == 2, f"за первый запуск 2 письма: {sorted(sent)}")
+check(d["closed_cleo"]["stage"] == dl.FAILED and SITE.dialogs["closed_cleo"]["stage"] == dl.FAILED,
+      "закрытая личка видна в панели «С ошибкой»")
 check(SHEET.status.get("closed_cleo") == ob.ST_UNDELIVERABLE, "закрытая личка → «Не доставлено»")
-accts = {v["account"] for v in d.values()}
+accts = {v["account"] for v in sent.values()}
 check(accts == {"1", "2"}, f"письма с двух аккаунтов: {accts}")
 run()
-check(len(dl.load()) == 2, "сразу повторный запуск — новых писем нет (темп 3–5 мин)")
+check(len(dl.load()) == 3, "сразу повторный запуск — новых писем нет (темп 3–5 мин)")
 for _ in range(6):
     tick(6)
     run()
@@ -332,10 +379,104 @@ a = {"started": "2020-01-01"}
 check(ob._cap_today(a) == 140, "потолок — 140")
 
 print("\n9) ИИ сломался → ответ уходит Савелию")
-check(dl.ai_intent(dl.ASKED_ACTUAL, ["да"], call=lambda s, u: 1 / 0) == dl.OTHER,
+check(dl.understand(dl.ASKED_ACTUAL, ["да вроде бы"], call=lambda s, u: 1 / 0)["intent"] == dl.OTHER,
       "сбой ИИ = «непонятно» = вам")
 check(dl.decide({"stage": dl.ASKED_PLACE, "site_shown": True}, dl.WHAT_SITE)["stage"] == dl.MANUAL,
       "второй раз «что за сайт?» — вам")
+
+print("\n10) Панель: переписка, команды, обучение")
+for i, n in enumerate(["ann", "bob", "cat", "dan", "eve"]):
+    q(n, f"z{i}", 4 + i)
+def push():
+    for _ in range(12):
+        tick(6); run()
+push()
+check({"ann", "bob", "cat", "dan", "eve"} <= set(dl.load()), "пять новых получили письмо")
+y = [m for m in SITE.messages.values() if m["author"] == "yes_yan"]
+check([m["who"] for m in y][:4] == ["bot", "them", "bot", "them"], "вся переписка видна на сайте")
+check(SITE.info["accounts"][0]["username"] == "farang_acc1", "сводка по аккаунтам на сайте")
+reply("ann", "ну наверное")
+tick(4); run()
+a = SITE.dialogs["ann"]
+m = [m for m in SITE.messages.values() if m["author"] == "ann"][-1]
+check(a["needs_human"] and a["held_stage"] == dl.ASKED_ACTUAL and m["intent"] == "yes"
+      and m["conf"] == 0.5, "неуверенный ответ → вам, с догадкой бота")
+c = SITE.cmd("intent", "ann", "yes")
+SITE.examples = [{"stage": dl.ASKED_ACTUAL, "text": "ну наверное", "intent": "yes"}]
+tick(4); run()
+check(SITE.done[c]["ok"] and stage("ann") == dl.ASKED_PLACE and not SITE.dialogs["ann"]["needs_human"],
+      "вы сказали «это да» → бот сам продолжил сценарий")
+calls = len(AI_CALLS)
+reply("bob", "Ну, наверное!")
+tick(4); run()
+check(stage("bob") == dl.ASKED_PLACE and len(AI_CALLS) == calls, "второй такой же ответ понял сам, без ИИ")
+c = SITE.cmd("text", "cat", "Здравствуйте, это Савелий")
+run(); run()
+said = W.said(dl.load()["cat"]["account"], "cat")
+check(SITE.done[c]["ok"] and said.count("Здравствуйте, это Савелий") == 1, "ваш текст ушёл ровно один раз")
+notes = len(W.notes)
+reply("cat", "да"); tick(4); run()
+check(stage("cat") == dl.MANUAL and SITE.dialogs["cat"]["needs_human"] and len(W.notes) == notes + 1,
+      "после вашего ответа бот не встревает, а зовёт вас")
+c = SITE.cmd("refuse", "cat"); run()
+check(SHEET.consent_set.get("cat") == "отказ" and stage("cat") == dl.CLOSED, "«Отказ» — в реестре, больше не берём")
+
+print("\n11) Сеть пропала посреди команды — двойной отправки нет")
+SITE.lose_answer = True
+c = SITE.cmd("text", "dan", "Одно сообщение"); run()
+SITE.lose_answer = False; run()
+real, calls_n = SITE.ask, [0]
+def flaky(p):
+    calls_n[0] += 1
+    return None if p["action"] == "outreach_sync" and calls_n[0] > 1 else real(p)
+c = SITE.cmd("text", "dan", "Второе сообщение")
+SITE.ask = flaky; run(); SITE.ask = real; SITE.lose_answer = True; SITE.lose_answer = False
+run(); run()
+said = W.said(dl.load()["dan"]["account"], "dan")
+check(said.count("Одно сообщение") == 1 and said.count("Второе сообщение") == 1, f"каждое по разу: {said[-2:]}")
+check(SITE.done[c]["ok"], "итог команды дошёл после восстановления связи")
+
+print("\n12) Выключатели")
+SITE.settings["auto_on"] = False
+was = len(W.said(dl.load()["eve"]["account"], "eve"))
+reply("eve", "да"); tick(4); run()
+check(len(W.said(dl.load()["eve"]["account"], "eve")) == was and SITE.dialogs["eve"]["needs_human"],
+      "автоответы выключены — бот молчит и ждёт подтверждения")
+SITE.settings["cold_on"] = False
+q("late", "late", 5); q("late2", "late2", 6)
+for _ in range(3):
+    tick(30); run()
+check("late" not in dl.load() and any(x["author"] == "late" for x in SITE.info["queue"]),
+      "первые письма выключены — никому не пишет, но очередь видна")
+SITE.settings.update(cold_on=True, paused_accounts=["1"]); tick(10); run()
+check("late" in dl.load() and dl.load()["late"]["account"] == "2" and "late2" not in dl.load(),
+      "аккаунт 1 на паузе — пишет только второй")
+SITE.settings.update(paused_accounts=[]); SITE.down = True
+before = set(dl.load()); tick(10); run()
+check(set(dl.load()) == before, "сайт недоступен — новых писем нет")
+SITE.down = False
+
+print("\n13) Проверка на себе и тексты из панели; ночью — только команды")
+SITE.settings["texts"] = {"first": ["Привет! Проверка"], "done": ["без ссылки"], "ask": ["Берём?"]}
+c = SITE.cmd("test", "savely_test", "card-1")
+before = set(dl.load()); run(in_hours=False)
+d = dl.load()
+check(set(d) - before == {"savely_test"}, "ночью ушло только тестовое письмо")
+acc = d["savely_test"]["account"]
+check(W.said(acc, "savely_test")[0].startswith("Привет! Проверка https://"), "текст из панели")
+reply("savely_test", "да"); run(in_hours=False)
+check(W.said(acc, "savely_test")[-1] == "Берём?", "тест отвечает даже при выключенных автоответах")
+reply("savely_test", "👍"); run(in_hours=False)
+check("listing/card-1" in W.said(acc, "savely_test")[-1], "«готово» без места под ссылку заменено стандартным")
+check("savely_test" not in SHEET.status, "тест в таблицу не попал")
+SITE.settings["texts"] = {}
+
+print("\n14) Молчун ответил позже")
+SITE.settings["auto_on"] = True
+reply("silent_sam", "да, актуально"); tick(4); run()
+check(stage("silent_sam") == dl.ASKED_PLACE, "диалог продолжился с вопроса про размещение")
+b0 = W.dialog_calls; run()
+check(W.dialog_calls - b0 == 2, "на проверку ответов — один запрос на аккаунт")
 
 print("\nЖурнал бота (хвост):")
 print("".join(open(ob.LOG_FILE, encoding="utf-8").readlines()[-8:]))

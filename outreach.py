@@ -1,4 +1,10 @@
 """
+С 22.12.2026 — «ИИ-МЕНЕДЖЕР»: ботом управляет панель /admin/outreach на сайте
+(выключатели «Первые письма» и «Автоответы», тексты, ответы продавцам, проверка
+на себе, поправки «верно / неверно», на которых бот учится). Связь — panel.py.
+На сервере один раз python3 sendon.py; дальше всё с сайта. Команды из панели
+выполняются в любое время, сам бот пишет только в окне 9–21.
+
 С 21.12.2026 — АВТО-ДИАЛОГ (решения Савелия, сценарий — в dialog.py):
   - бот не только пишет первым, но и ВЕДЁТ переписку: «актуально?» → «можно
     разместим? бесплатно» → «готово ✅ + ссылка на карточку»; «что за сайт?» —
@@ -307,10 +313,11 @@ async def notify(client, text: str) -> None:
         _log(f"  (не смог отправить предупреждение: {type(e).__name__}: {e})")
 
 
-def peer_from_cache(peers: dict, author: str):
+def peer_from_cache(peers: dict, author: str, acct_id: str | None = None):
     """Готовый «адрес» автора из памяти — тогда поиск ника через Telegram не нужен."""
     rec = peers.get(author)
-    if not rec:
+    # «адрес» действует только для того аккаунта, который его получил
+    if not rec or (acct_id is not None and rec.get("acct") != acct_id):
         return None
     try:
         from telethon.tl.types import InputPeerUser
@@ -319,12 +326,12 @@ def peer_from_cache(peers: dict, author: str):
         return None
 
 
-def peer_to_cache(peers: dict, author: str, entity) -> None:
+def peer_to_cache(peers: dict, author: str, entity, acct_id: str | None = None) -> None:
     uid = getattr(entity, "id", None)
     ahash = getattr(entity, "access_hash", None)
     if uid is None or ahash is None:
         return
-    peers[author] = {"id": uid, "hash": ahash,
+    peers[author] = {"id": uid, "hash": ahash, "acct": acct_id,
                      "at": datetime.now(timezone.utc).isoformat()}
     _save_json(PEERS_FILE, peers)
 
@@ -412,15 +419,23 @@ def _bkk_today() -> str:
     return datetime.now(BKK).strftime("%Y-%m-%d")
 
 
-async def _say(client, entity, dlg: dict, text: str):
-    """Отправить сообщение в диалоге и запомнить, что это написал бот."""
+def _set(dlg: dict, sheet, author: str, **kw) -> None:
+    """Поменять поля диалога; статус — ещё и в таблицу (кроме тестовых)."""
+    dlg.update(kw)
+    dlg["dirty"] = True
+    if kw.get("status") and sheet and not dlg.get("test"):
+        sheet.mark_written(author, kw["status"])
+
+
+async def _say(client, entity, dlg: dict, text: str, who: str = "bot"):
+    """Отправить сообщение в диалоге и запомнить, что это написал бот
+    (who='me' — текст Савелия из панели)."""
     msg = await client.send_message(entity, text)
     mid = getattr(msg, "id", 0) or 0
     dlg.setdefault("bot_ids", []).append(mid)
     dlg["last_seen_id"] = max(int(dlg.get("last_seen_id") or 0), mid)
     dlg["last_out_at"] = _now().isoformat()
-    dlg.setdefault("history", []).append({"who": "bot", "text": text[:300],
-                                          "at": _now().isoformat()})
+    dl.remember(dlg, who, text, f"{dlg.get('account')}:{mid}", _now(), stage=dlg.get("stage"))
     return msg
 
 
@@ -436,114 +451,287 @@ def _ban_pause(acct: dict) -> tuple:
     return streak, hours, until, restarted
 
 
+async def _entity(client, peers: dict, author: str, acct_id: str):
+    entity = peer_from_cache(peers, author, acct_id)
+    if entity is None:
+        entity = await client.get_entity(author)
+        peer_to_cache(peers, author, entity, acct_id)
+    return entity
+
+
+async def fresh_chats(client) -> dict | None:
+    """Последнее сообщение в каждом из свежих чатов: {id человека: номер}.
+    ОДИН запрос вместо запроса на каждого продавца — иначе при сотнях диалогов
+    Telegram начнёт тормозить аккаунт. None — список не прочитался."""
+    try:
+        chats = await client.get_dialogs(limit=200)
+    except Exception as e:  # noqa: BLE001
+        _log(f"  ⚠ список чатов не прочитан ({type(e).__name__}: {e})")
+        return None
+    out = {}
+    for c in chats:
+        if getattr(c, "is_user", True) and getattr(c, "message", None):
+            out[c.id] = c.message.id
+    return out
+
+
 async def handle_replies(client, acct_id: str, acct: dict, dialogs: dict, peers: dict,
-                         sheet, only_test: bool = False, ai_call=None) -> int:
-    """Читает ответы в чатах этого аккаунта и ведёт диалог по сценарию."""
+                         sheet, only_test: bool = False, ai_call=None, auto: bool = True,
+                         examples: list | None = None) -> int:
+    """Читает новые сообщения в чатах этого аккаунта и ведёт диалог по сценарию.
+    auto=False — сам не отвечает: понял ответ и ждёт подтверждения в панели."""
     from telethon.errors import FloodWaitError, PeerFloodError
+    mine = [(a, d) for a, d in dialogs.items()
+            if d.get("account") == acct_id and d.get("stage") != dl.FAILED
+            and (d.get("test") or not only_test)]
+    if not mine:
+        return 0
+    tops = await fresh_chats(client)
+    if tops is None:
+        return 0
     handled = 0
-    for author, dlg in list(dialogs.items()):
-        if dlg.get("account") != acct_id or dlg.get("stage") not in dl.ACTIVE:
-            continue
-        if only_test and not dlg.get("test"):
-            continue
-        entity = peer_from_cache(peers, author)
+    for author, dlg in mine:
+        seen = int(dlg.get("last_seen_id") or 0)
+        uid = (peers.get(author) or {}).get("id")
+        if uid is not None and tops.get(int(uid), 0) <= seen:
+            continue  # ничего нового
         try:
-            if entity is None:
-                entity = await client.get_entity(author)
-                peer_to_cache(peers, author, entity)
-            msgs = await client.get_messages(entity, limit=30,
-                                             min_id=int(dlg.get("last_seen_id") or 0))
+            entity = await _entity(client, peers, author, acct_id)
+            msgs = await client.get_messages(entity, limit=30, min_id=seen)
+        except FloodWaitError as e:
+            _log(f"  ⏳ FloodWait {e.seconds}с при чтении — дочитаю в следующий запуск")
+            break
         except Exception as e:  # noqa: BLE001
             _log(f"  ⚠ @{author}: не прочитал чат ({type(e).__name__}: {e})")
             continue
         msgs = sorted(msgs or [], key=lambda m: m.id)
         if not msgs:
             continue
-        dlg["last_seen_id"] = max(int(dlg.get("last_seen_id") or 0), msgs[-1].id)
+        dlg["last_seen_id"] = max(seen, msgs[-1].id)
         bot_ids = set(dlg.get("bot_ids") or [])
         human_out = [m for m in msgs if getattr(m, "out", False) and m.id not in bot_ids]
         incoming = [m for m in msgs if not getattr(m, "out", False)]
+        body = lambda m: (m.message or "").strip() or dl.NO_TEXT  # noqa: E731
+        if incoming:
+            dlg["got_reply"] = True
+            dlg["last_in_at"] = _now().isoformat()
+        was = dlg["stage"]
         if human_out:
             # в чат написал человек с этого аккаунта — дальше ведёт он
-            dlg["stage"] = dl.MANUAL
-            if sheet:
-                sheet.mark_written(author, dl.ST_MANUAL)
+            for m in msgs:
+                if m in human_out or m in incoming:
+                    dl.remember(dlg, "me" if m in human_out else "them", body(m),
+                                f"{acct_id}:{m.id}", _now(), stage=was)
+            _set(dlg, sheet, author, stage=dl.MANUAL, status=dl.ST_MANUAL,
+                 held_stage=was if was in dl.ACTIVE else dlg.get("held_stage"),
+                 needs_human=msgs[-1] in incoming, reason="вы пишете сами")
             _log(f"  ✋ @{author}: в чат написали вручную — бот вышел из диалога")
             continue
         if not incoming:
             continue
-        texts = [(m.message or "").strip() or "[вложение без текста]" for m in incoming]
-        dlg["got_reply"] = True
-        for t in texts:
-            dlg.setdefault("history", []).append({"who": "them", "text": t[:300],
-                                                  "at": _now().isoformat()})
-        intent = dl.ai_intent(dlg["stage"], texts, call=ai_call)
-        was = dlg["stage"]
-        act = dl.decide(dlg, intent)
-        _log(f"  💬 @{author} [{was}] «{' / '.join(texts)[:120]}» → {intent} → {act['stage']}")
+        texts = [body(m) for m in incoming]
+        # молчун всё-таки ответил — продолжаем с вопроса «актуально?»
+        step = dl.ASKED_ACTUAL if was == dl.SILENT else was
+        led_by_bot = step in dl.ACTIVE
+        ask = step if led_by_bot else (dlg.get("held_stage") or dl.ASKED_ACTUAL)
+        got = dl.understand(ask, texts, examples, call=ai_call)
+        rec = dl.remember(dlg, "them", "\n".join(texts), f"{acct_id}:{incoming[-1].id}", _now(),
+                          stage=ask, intent=got["guess"], conf=round(got["conf"], 2),
+                          source=got["source"])
+        handled += 1
+        _log(f"  💬 @{author} [{was}] «{' / '.join(texts)[:120]}» → {got['guess']} "
+             f"({got['source']}, {got['conf']:.2f})")
+        if not led_by_bot:
+            # диалог ведёт Савелий: показать в панели, позвать один раз
+            call_him = not dlg.get("needs_human")
+            _set(dlg, None, author, needs_human=True, reason="ответил вам", stage=dl.MANUAL)
+            if call_him:
+                await _call_owner(client, acct_id, author, dlg, texts)
+            continue
+        dlg["stage"] = step
+        shown = dlg.get("site_shown")
+        if auto or dlg.get("test"):
+            act = dl.decide(dlg, got["intent"])
+            if act["notify"] and got["intent"] == dl.OTHER and got["guess"] != dl.OTHER:
+                act["reason"] = "бот не уверен, что понял"
+        else:
+            act = dl.decide(dict(dlg), got["intent"])
+            if act["send"]:  # сам не отвечает — ждёт кнопки в панели
+                act = {"send": [], "stage": dl.MANUAL, "status": None, "notify": True,
+                       "reason": "автоответы выключены — подтвердите в панели"}
         try:
-            try:
-                await client.send_read_acknowledge(entity)
-            except Exception:  # noqa: BLE001
-                pass
-            for text in act["send"]:
-                await asyncio.sleep(random.randint(REPLY_PAUSE_MIN, REPLY_PAUSE_MAX))
-                await _say(client, entity, dlg, text)
+            await _send_all(client, entity, dlg, act["send"])
         except FloodWaitError as e:
             _log(f"  ⏳ @{author}: FloodWait {e.seconds}с — отвечу в следующий запуск")
-            dlg["stage"] = was
-            dlg["last_seen_id"] = incoming[0].id - 1  # перечитать этот ответ снова
+            _undo(dlg, rec, was, shown, incoming)
             break
         except PeerFloodError:
             streak, hours, until, _ = _ban_pause(acct)
             _log(f"  🚫 аккаунт {acct_id}: PeerFlood при ответе — пауза {hours} ч")
-            dlg["stage"] = was
-            dlg["last_seen_id"] = incoming[0].id - 1
+            _undo(dlg, rec, was, shown, incoming)
             break
         except Exception as e:  # noqa: BLE001
             _log(f"  ⚠ @{author}: ответ не ушёл ({type(e).__name__}: {e}) — отдаю Савелию")
             act.update(stage=dl.MANUAL, status=dl.ST_MANUAL, notify=True,
                        reason=f"бот не смог ответить: {type(e).__name__}")
-        dlg["stage"] = act["stage"]
-        dlg["intent"] = intent
-        handled += 1
-        if sheet and act["status"]:
-            sheet.mark_written(author, act["status"])
-        if sheet and act["stage"] == dl.DONE and was != dl.DONE:
-            try:
-                sheet.set_consent(author, "согласен", "ответил «да» боту рассылки")
-            except Exception:  # noqa: BLE001
-                pass
+        _apply(dlg, sheet, author, act, step, got["guess"])
         if act["notify"]:
-            me = await client.get_me()
-            await notify(client, (
-                f"🙋 Нужен ваш ответ: @{author} ({act['reason']}).\n"
-                f"Написал(а): «{' / '.join(texts)[:400]}»\n"
-                f"Переписка в аккаунте @{getattr(me, 'username', '') or acct_id}.\n"
-                f"Пост: {dlg.get('link')}\n"
-                f"Карточка: {dl.listing_url(dlg.get('listing_id'))}"))
+            await _call_owner(client, acct_id, author, dlg, texts)
     return handled
+
+
+async def _send_all(client, entity, dlg, texts) -> None:
+    if texts:
+        try:
+            await client.send_read_acknowledge(entity)
+        except Exception:  # noqa: BLE001
+            pass
+    for text in texts:
+        await asyncio.sleep(random.randint(REPLY_PAUSE_MIN, REPLY_PAUSE_MAX))
+        await _say(client, entity, dlg, text)
+
+
+def _undo(dlg, rec, was, shown, incoming) -> None:
+    """Ответить не дали — вернуть всё как было, чтобы перечитать ответ снова."""
+    dlg["history"] = [h for h in dlg["history"] if h is not rec]
+    dlg.update(stage=was, site_shown=shown, last_seen_id=incoming[0].id - 1)
+
+
+STEP_NO = {dl.ASKED_ACTUAL: 1, dl.ASKED_PLACE: 2, dl.DONE: 3}
+
+
+def _apply(dlg: dict, sheet, author: str, act: dict, was: str, intent: str) -> None:
+    """Записать итог шага: диалог, таблица, реестр согласий."""
+    kw = {"stage": act["stage"], "last_intent": intent, "needs_human": act["notify"],
+          "reason": act["reason"], "step": max(int(dlg.get("step") or 0),
+                                               STEP_NO.get(act["stage"], 0))}
+    if act["stage"] == dl.MANUAL:
+        kw["held_stage"] = was
+    if act["status"]:
+        kw["status"] = act["status"]
+    _set(dlg, sheet, author, **kw)
+    if sheet and not dlg.get("test") and act["stage"] == dl.DONE and was != dl.DONE:
+        try:
+            sheet.set_consent(author, "согласен", "ответил «да» боту рассылки")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def _call_owner(client, acct_id, author, dlg, texts) -> None:
+    me = await client.get_me()
+    await notify(client, (
+        f"🙋 Нужен ваш ответ: @{author} ({dlg.get('reason')}).\n"
+        f"Написал(а): «{' / '.join(texts)[:400]}»\n"
+        f"Переписка в аккаунте @{getattr(me, 'username', '') or acct_id}.\n"
+        f"Ответить в панели: {dl.SITE_URL}/ru/admin/outreach/{author}\n"
+        f"Карточка: {dl.listing_url(dlg.get('listing_id'))}"))
+
+
+# ─────────────────────── команды из панели ───────────────────────
+async def run_commands(client, acct_id: str, acct: dict, dialogs: dict, peers: dict,
+                       sheet, panel, save, first_acct: bool) -> int:
+    """Выполнить то, что Савелий нажал в панели, для диалогов этого аккаунта."""
+    from telethon.errors import PeerFloodError
+    n = 0
+    for cmd in list(panel.commands):
+        author, kind = _norm_author(cmd.get("author")), cmd.get("kind")
+        payload = str(cmd.get("payload") or "")
+        dlg = dialogs.get(author)
+        if kind == "test":
+            if not first_acct:
+                continue
+        elif dlg is None:
+            panel.begin(cmd)
+            panel.result(cmd, False, "бот не знает такого диалога")
+            continue
+        elif dlg.get("account") != acct_id:
+            continue
+        panel.begin(cmd)
+        save()  # запомнить ДО отправки: лучше не отправить, чем отправить дважды
+        try:
+            if kind == "test":
+                if dlg is not None and not dlg.get("test"):
+                    raise ValueError("с этим человеком уже идёт настоящий диалог")
+                entity = await _entity(client, peers, author, acct_id)
+                await first_message(client, acct_id, acct, entity, author,
+                                    {"link": dl.listing_url(payload), "listing_id": payload},
+                                    dialogs, None, None, test=True)
+            elif kind == "text":
+                entity = await _entity(client, peers, author, acct_id)
+                await _say(client, entity, dlg, payload, who="me")
+                held = dlg["stage"] if dlg["stage"] in dl.ACTIVE else dlg.get("held_stage")
+                _set(dlg, sheet, author, stage=dl.MANUAL, held_stage=held, needs_human=False,
+                     reason="вы ответили", status=dl.ST_MANUAL)
+            elif kind == "intent":
+                await _confirmed(client, acct_id, dialogs, peers, sheet, author, dlg, payload)
+            elif kind in ("close", "refuse"):
+                if kind == "refuse" and sheet and not dlg.get("test"):
+                    if not sheet.set_consent(author, "отказ", "отказался в переписке с ботом"):
+                        raise RuntimeError("таблица не записала «отказ»")
+                if kind == "refuse":
+                    dlg["last_intent"] = dl.NO
+                _set(dlg, None, author, stage=dl.CLOSED, needs_human=False,
+                     reason="отказ — больше не берём" if kind == "refuse" else "разобрано")
+            else:
+                raise ValueError(f"неизвестная команда {kind}")
+            panel.result(cmd, True)
+            _log(f"  🖐 панель: {kind} → @{author}")
+        except PeerFloodError:
+            _, hours, _, _ = _ban_pause(acct)
+            panel.result(cmd, False, f"Telegram ограничил аккаунт, пауза {hours} ч")
+        except Exception as e:  # noqa: BLE001
+            panel.result(cmd, False, f"{type(e).__name__}: {e}")
+            _log(f"  ⚠ панель: {kind} → @{author} не вышло ({type(e).__name__}: {e})")
+        n += 1
+        save()
+    return n
+
+
+async def _confirmed(client, acct_id, dialogs, peers, sheet, author, dlg, intent) -> None:
+    """Савелий сказал, что значил ответ, — бот продолжает сценарий с того шага."""
+    if intent not in dl.INTENTS:
+        raise ValueError("неизвестный смысл ответа")
+    step = dlg["stage"] if dlg["stage"] in dl.ACTIVE else (dlg.get("held_stage") or dl.ASKED_ACTUAL)
+    if intent in (dl.NO, dl.SOLD):
+        _set(dlg, sheet, author, stage=dl.CLOSED, held_stage=step, needs_human=False,
+             last_intent=intent, status=dl.ST_MANUAL,
+             reason="не хочет" if intent == dl.NO else "продано / неактуально")
+        return
+    trial = {**dlg, "stage": step}
+    if intent == dl.WHAT_SITE:
+        trial["site_shown"] = False  # Савелий просит рассказать — рассказываем
+    act = dl.decide(trial, intent)
+    if act["notify"]:  # сценария на такой ответ нет — остаётся за Савелием
+        _set(dlg, None, author, last_intent=intent)
+        return
+    entity = await _entity(client, peers, author, acct_id)
+    await _send_all(client, entity, dlg, act["send"])
+    dlg["site_shown"] = trial.get("site_shown")
+    _apply(dlg, sheet, author, act, step, intent)
 
 
 async def first_message(client, acct_id, acct, entity, author, row, dialogs, contacted,
                         sheet, test=False) -> dict:
     """Первое письмо «актуально?» и заведение диалога."""
     dlg = dl.new_dialog(acct_id, row["link"], row.get("listing_id"), _now(), test=test)
-    await _say(client, entity, dlg, pick_message() + row["link"])
+    first = random.choice(dl.TEXTS["first"]) + " " if dl.TEXTS.get("first") else pick_message()
+    await _say(client, entity, dlg, first + row["link"])
     dialogs[author] = dlg
+    _set(dlg, sheet, author, status=dl.ST_ASKED)
     dl.save(dialogs)
-    contacted["authors"][author] = {
-        "status": "sent", "at": _now().isoformat(), "account": acct_id,
-        "link": row["link"],
-    }
-    _save_json(CONTACTED_FILE, contacted)
-    if sheet:
-        sheet.mark_written(author, dl.ST_ASKED)
+    if contacted is not None and not test:
+        contacted["authors"][author] = {
+            "status": "sent", "at": _now().isoformat(), "account": acct_id,
+            "link": row["link"],
+        }
+        _save_json(CONTACTED_FILE, contacted)
     return dlg
 
 
-async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
-    """Один запуск: (1) ответы во всех чатах, (2) напоминания, (3) новые письма.
+async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
+                   in_hours: bool = True):
+    """Один запуск: (0) команды из панели, (1) ответы во всех чатах,
+    (2) напоминания, (3) новые письма. in_hours=False — ночь: только команды и тест.
     ai_call / client_factory / site / sheet — подмены для прогона без сети."""
     from telethon.errors import FloodWaitError, PeerFloodError
 
@@ -560,30 +748,48 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
     accounts = state.setdefault("accounts", {})
     total_sent = 0
 
-    # таблица — источник правды «кому уже писали»; не прочиталась → новых не пишем
-    statuses, consents, can_cold = {}, {}, True
-    if sheet is None and os.environ.get("SHEET_WEBHOOK_URL"):
-        from sheets import Sheet
-        sheet = Sheet()
-    if sheet is not None:
-        statuses = sheet.read_statuses()
-        consents = sheet.read_consents()
-        if statuses is None or consents is None:
-            _log("⚠ таблица не прочиталась — сегодня только ответы, новых писем не шлю")
-            statuses, consents, can_cold = statuses or {}, consents or {}, False
     if site is None:
         from syncsite import Site
         site = Site()
-        if not site.ready:
-            _log("⚠ нет SITE_API_URL/RECON_API_TOKEN — новых писем не шлю")
-            can_cold = False
+    if not getattr(site, "ready", True):
+        _log("⚠ нет SITE_API_URL/RECON_API_TOKEN — без сайта и панели не работаю")
+        return
+    if sheet is None and os.environ.get("SHEET_WEBHOOK_URL"):
+        from sheets import Sheet
+        sheet = Sheet()
 
-    # кандидаты на первое письмо — один раз на запуск, общие для аккаунтов
+    def save_all():
+        dl.save(dialogs)
+        _save_json(STATE_FILE, state)
+
+    from panel import Panel
+    panel = Panel(site, state)
+    if not panel.sync(dialogs):
+        _log("⚠ панель на сайте не ответила — работаю по последним настройкам")
+    save_all()
+    cfg = panel.cfg
+    dl.apply_texts(cfg.get("texts"))
+    cold_on, auto_on = bool(cfg["cold_on"]) and in_hours, bool(cfg["auto_on"])
+
+    # кандидаты на первое письмо — один раз на запуск, общие для аккаунтов.
+    # При выключенных письмах очередь для показа в панели обновляем раз в час.
     cands = []
-    if can_cold:
-        raw = pick_candidates(contacted, SITE_CHECK_MAX, statuses, dialogs, consents)
-        cands = live_on_site(site, raw)
-        _log(f"· свежих авторов в очереди: {len(raw)}, из них объявление в каталоге: {len(cands)}")
+    shown_at = _parse_dt(state.get("queue_at"))
+    if cold_on or not shown_at or _now() - shown_at > timedelta(hours=1):
+        # таблица — источник правды «кому уже писали»; не прочиталась → не пишем
+        statuses = sheet.read_statuses() if sheet else {}
+        consents = sheet.read_consents() if sheet else {}
+        if statuses is None or consents is None:
+            _log("⚠ таблица не прочиталась — новых писем сейчас не шлю")
+        else:
+            raw = pick_candidates(contacted, SITE_CHECK_MAX, statuses, dialogs, consents)
+            cands = live_on_site(site, raw)
+            state["queue_at"] = _now().isoformat()
+            _log(f"· свежих авторов в очереди: {len(raw)}, из них объявление в каталоге: {len(cands)}")
+        state["queue"] = [{"author": _norm_author(r["author"]), "link": r["link"],
+                           "listing_id": r["listing_id"], "date": r.get("date")}
+                          for r in cands[:40]]
+    alive = set()
 
     if client_factory is None:
         from telethon.sessions import StringSession
@@ -600,16 +806,29 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
             await client.connect()
             if not await client.is_user_authorized():
                 _log(f"⚠ аккаунт {acct_id}: сессия не залогинена — пропускаю")
+                acct["ok"] = False
                 continue
+            acct["ok"] = True
+            me = await client.get_me()
+            acct["username"] = getattr(me, "username", "") or ""
+            first_acct = not alive
+            alive.add(acct_id)
+
+            # 0. команды Савелия из панели
+            await run_commands(client, acct_id, acct, dialogs, peers, sheet, panel,
+                               save_all, first_acct)
 
             # 1. ответы — всегда, даже если аккаунт на паузе по первым письмам
             n = await handle_replies(client, acct_id, acct, dialogs, peers, sheet,
-                                     ai_call=ai_call)
+                                     only_test=not in_hours, ai_call=ai_call, auto=auto_on,
+                                     examples=panel.examples)
             dl.save(dialogs)
             if n:
                 _log(f"💬 аккаунт {acct_id}: обработано ответов {n}")
 
             # 2–3. писать первыми можно?
+            if not cold_on or acct_id in (cfg.get("paused_accounts") or []):
+                continue
             pu = _parse_dt(acct.get("paused_until"))
             if pu and _now() < pu:
                 _log(f"⏸ аккаунт {acct_id} на паузе до {pu.isoformat()} — первым не пишу")
@@ -627,13 +846,11 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
             # 2. напоминания молчунам (их писем — в общий лимит и темп)
             job = None
             for author, dlg in dialogs.items():
-                if dlg.get("account") != acct_id:
+                if dlg.get("account") != acct_id or dlg.get("test"):
                     continue
                 due = dl.due_reminder(dlg, _now(), REMIND_HOURS)
                 if due == "silent":
-                    dlg["stage"] = dl.SILENT
-                    if sheet:
-                        sheet.mark_written(author, dl.ST_SILENT)
+                    _set(dlg, sheet, author, stage=dl.SILENT, status=dl.ST_SILENT)
                     _log(f"  · @{author}: молчит и после напоминания — «{dl.ST_SILENT}»")
                 elif due == "remind" and job is None:
                     job = ("remind", author, dlg)
@@ -659,16 +876,11 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
                 await asyncio.sleep(random.randint(DELAY_MIN, DELAY_MAX) if attempts == 1
                                     else random.randint(RETRY_DELAY_MIN, RETRY_DELAY_MAX))
                 try:
-                    entity = peer_from_cache(peers, author)
-                    if entity is None:
-                        entity = await client.get_entity(author)
-                        peer_to_cache(peers, author, entity)
+                    entity = await _entity(client, peers, author, acct_id)
                     if kind == "remind":
-                        await _say(client, entity, payload, random.choice(dl.REMIND_TEXTS))
-                        payload["reminded"] = True
+                        await _say(client, entity, payload, dl.text_of("remind"))
+                        _set(payload, sheet, author, reminded=True, status=dl.ST_REMINDED)
                         dl.save(dialogs)
-                        if sheet:
-                            sheet.mark_written(author, dl.ST_REMINDED)
                         _log(f"  🔁 @{author} ← напоминание, аккаунт {acct_id}")
                     else:
                         await first_message(client, acct_id, acct, entity, author, payload,
@@ -702,11 +914,15 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
                         _log(f"  ⚠ @{author}: напоминание не ушло ({reason})")
                     elif ek == "premium":
                         _mark_bad(contacted, author, "premium", reason, acct_id)
+                        dialogs[author] = dl.failed_dialog(
+                            acct_id, payload, "пишут только с Telegram Premium", ST_PREMIUM, _now())
                         if sheet:
                             sheet.mark_written(author, ST_PREMIUM)
                         _log(f"  ⭐ @{author}: пишут только Premium — «{ST_PREMIUM}»")
                     elif ek == "permanent":
                         _mark_bad(contacted, author, "undeliverable", reason, acct_id)
+                        dialogs[author] = dl.failed_dialog(
+                            acct_id, payload, "личка закрыта или ника нет", ST_UNDELIVERABLE, _now())
                         if sheet:
                             sheet.mark_written(author, ST_UNDELIVERABLE)
                         _log(f"  ↷ @{author}: написать не выйдет ({type(e).__name__})")
@@ -716,6 +932,8 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
                         if n >= FAIL_LIMIT:
                             fails.pop(author, None)
                             _mark_bad(contacted, author, "undeliverable", reason, acct_id)
+                            dialogs[author] = dl.failed_dialog(
+                                acct_id, payload, f"сбой: {reason}", ST_UNDELIVERABLE, _now())
                             if sheet:
                                 sheet.mark_written(author, ST_UNDELIVERABLE)
                         _log(f"  ↻ @{author}: сбой ({reason}), попытка {n} из {FAIL_LIMIT}")
@@ -738,6 +956,27 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None):
             dl.save(dialogs)
             _save_json(STATE_FILE, state)
 
+    # команда для аккаунта, который не вошёл, — сказать об этом в панели
+    for cmd in list(panel.commands):
+        panel.begin(cmd)
+        panel.result(cmd, False, "аккаунт не в сети — войдите на сервере: loginsend.py")
+    sent_to = set(dialogs)
+    state["queue"] = [q for q in state.get("queue", []) if q["author"] not in sent_to]
+    info = {
+        "accounts": [{"id": a, "username": accounts[a].get("username", ""),
+                      "ok": accounts[a].get("ok", False),
+                      "sent_today": accounts[a].get("sent_today", 0),
+                      "cap": _cap_today(accounts[a]),
+                      "next_at": accounts[a].get("next_allowed_at"),
+                      "paused_until": accounts[a].get("paused_until")}
+                     for a in sessions if a in accounts],
+        "queue": state["queue"], "queue_at": state.get("queue_at"),
+        "in_hours": in_hours, "hours": HOURS,
+    }
+    # второй заход: отдать сделанное. Команды, пришедшие за это время, не
+    # начаты — сайт отдаст их снова в следующий запуск.
+    panel.sync(dialogs, info)
+    save_all()
     _log(f"🏁 запуск завершён; первых писем и напоминаний: {total_sent}")
 
 
@@ -748,7 +987,8 @@ def report() -> None:
     for d in dialogs.values():
         by[d.get("stage")] = by.get(d.get("stage"), 0) + 1
     names = {dl.ASKED_ACTUAL: "спросили «актуально?»", dl.ASKED_PLACE: "спросили «разместим?»",
-             dl.DONE: "разместили", dl.MANUAL: "переданы вам", dl.SILENT: "молчат"}
+             dl.DONE: "разместили", dl.MANUAL: "переданы вам", dl.SILENT: "молчат",
+             dl.CLOSED: "разобраны", dl.FAILED: "не доставлено"}
     print(f"Диалогов всего: {len(dialogs)}")
     for k, v in names.items():
         print(f"  {v}: {by.get(k, 0)}")
@@ -796,9 +1036,6 @@ def main():
         print("Отправка ВЫКЛЮЧЕНА. Включить: python3 sendon.py "
               "(тест без отправки: python3 outreach.py dry).")
         return
-    if not within_hours():
-        print(f"Сейчас вне рабочих часов ({HOURS}, Бангкок) — ничего не делаю.")
-        return
     import fcntl
     with open(LOCK_FILE, "w") as lock:
         try:
@@ -806,7 +1043,7 @@ def main():
         except OSError:
             print("Прошлый запуск ещё идёт — выхожу.")
             return
-        asyncio.run(send_all())
+        asyncio.run(send_all(in_hours=within_hours()))
 
 
 if __name__ == "__main__":
