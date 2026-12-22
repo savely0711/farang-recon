@@ -294,7 +294,8 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
             card = build_listing(text, schema, allow_no_price=True, photos=jpgs)
         if card["ok"]:
             doubt = "что продают, ИИ понял по фото"
-        elif card.get("unclear"):
+        elif card.get("unclear") and jpgs:
+            # без фото и без понятного текста человеку там тоже нечего решать
             card, doubt = manual_card(text), f"ИИ не разобрал пост ({why[:80]})"
     if not card["ok"]:
         return fail(card["reason"])

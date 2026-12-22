@@ -419,6 +419,9 @@ check("распознано по фото → на проверку челове
 seen, sent, marks = _run_post(['{"kind":"unclear"}', "не буду готовить"], _PIC)
 check("не разобрал и с фото → заготовка в ручную очередь",
       sent[0]["category_slug"] == "misc" and "не разобрал" in sent[0]["doubt"])
+s2 = _run_post(["поговорим?"], [])
+check("болтовня без фото в ручную очередь не идёт", not s2[1] and s2[2])
+check("пост передан ИИ как данные, в рамке", "<post>" in s2[0][0])
 check("контакты из заготовки вычищены", "@ivan" not in sent[0]["description"] and "234" not in sent[0]["description"])
 seen, sent, marks = _run_post(['{"kind":"no"}'], _PIC)
 check("«куплю/ищу» по-прежнему отсеиваем без второго запроса", len(seen) == 1 and not sent)
