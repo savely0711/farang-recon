@@ -172,6 +172,7 @@ class FakeSite:
         self.review = {"https://t.me/bara/review"}
         self.settings = {"cold_on": True, "auto_on": True, "paused_accounts": [], "texts": {}}
         self.dialogs, self.messages, self.cmds, self.done = {}, {}, [], {}
+        self.members = {"member_mia"}
         self.examples, self.info, self.down, self.lose_answer = [], None, False, False
 
     def cmd(self, kind, author, payload=""):
@@ -196,6 +197,8 @@ class FakeSite:
                 return None
             return {"ok": True, "settings": self.settings, "examples": self.examples,
                     "commands": [c for c in self.cmds if c["id"] not in self.done]}
+        if payload["action"] == "registered":
+            return {"ok": True, "registered": [n for n in payload["nicks"] if n in self.members]}
         assert payload.get("ids") is True
         st, ids = {}, {}
         for link in payload["links"]:
@@ -256,6 +259,10 @@ def stage(nick):
 def q(nick, slug, hours_ago):
     d = CLOCK[0] - timedelta(hours=hours_ago)
     outreach_queue.enqueue(nick, f"https://t.me/bara/{slug}", d)
+    st = ob._load_json(ob.STATE_FILE, None)
+    if st:  # очередь собирается раз в час — в прогоне просим сразу
+        st["queue_at"] = None
+        ob._save_json(ob.STATE_FILE, st)
 
 
 q("old_seller", "old", 24 * 20)        # старше 14 дней — пропуск
@@ -266,6 +273,9 @@ q("in_review", "review", 10)            # на сайте ждёт модера�
 q("too_new", "new", 1)                  # моложе 3 ч — пока пропуск
 for i, n in enumerate(["silent_sam", "manual_max", "sold_sue", "site_sid", "yes_yan"]):
     q(n, f"p{i}", 5 + i)                # yes_yan — самый свежий
+q("member_mia", "mm", 6)                # есть аккаунт на сайте, таблица ещё не знает
+q("two_ads", "review", 4)               # свежее — на модерации…
+q("two_ads", "older", 20)               # …зато более раннее в каталоге
 q("yes_yan", "p9", 30)                  # второе объявление того же автора — старее
 q("closed_cleo", "cc", 4.5)             # личка закрыта
 W.privacy.add("closed_cleo")
@@ -289,7 +299,7 @@ d = dl.load()
 names = set(d)
 check({"silent_sam", "manual_max", "sold_sue", "site_sid", "yes_yan"} <= names,
       f"все пятеро получили «актуально?»: {sorted(names)}")
-check(not names & {"old_seller", "written_before", "refuser", "selfreg", "in_review"},
+check(not names & {"old_seller", "written_before", "refuser", "selfreg", "in_review", "member_mia"},
       "старые / «Да» / отказ / зарегистрирован / на модерации — не тронуты")
 check(SHEET.status.get("yes_yan") == dl.ST_ASKED, "в таблице «Спросили»")
 check(d["yes_yan"]["listing_id"] == "id-p4",
@@ -477,6 +487,30 @@ reply("silent_sam", "да, актуально"); tick(4); run()
 check(stage("silent_sam") == dl.ASKED_PLACE, "диалог продолжился с вопроса про размещение")
 b0 = W.dialog_calls; run()
 check(W.dialog_calls - b0 == 2, "на проверку ответов — один запрос на аккаунт")
+
+print("\n15) Очередь: все за две недели, кроме зарегистрированных")
+check("two_ads" in dl.load() and dl.load()["two_ads"]["listing_id"] == "id-older",
+      "свежее объявление не в каталоге — взято более раннее")
+SITE.settings["cold_on"] = False
+for i in range(330):
+    q(f"mass{i}", f"m{i}", 5 + i * 0.5)
+SITE.members |= {"mass0", "mass7"}
+tick(6); run()
+names = {x["author"] for x in SITE.info["queue"]}
+check(SITE.info["queue_total"] >= 328 and {"mass1", "mass329"} <= names, "в очереди все, а не первые 60")
+check(not names & {"mass0", "mass7", "member_mia"}, "зарегистрированных в очереди нет")
+check(SITE.info["queue_counts"]["registered"] >= 3, "сколько исключили — видно")
+SITE.members.add("mass1"); SITE.settings["cold_on"] = True
+CLOCK[0] = CLOCK[0].replace(hour=5) + timedelta(days=1)
+run()
+check("mass1" not in dl.load() and "mass2" in dl.load(), "зарегистрировался за последний час — уже не пишем")
+SITE.members.add("mass2")
+n = len(W.said(dl.load()["mass2"]["account"], "mass2"))
+SITE.settings["cold_on"] = True
+for _ in range(4):
+    tick(60 * 13); run()
+check(stage("mass2") == dl.CLOSED and len(W.said(dl.load()["mass2"]["account"], "mass2")) == n,
+      "зарегистрировался после письма — не напоминаем")
 
 print("\nЖурнал бота (хвост):")
 print("".join(open(ob.LOG_FILE, encoding="utf-8").readlines()[-8:]))

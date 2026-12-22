@@ -351,9 +351,12 @@ import dialog as dl
 REMIND_HOURS = float(os.environ.get("OUTREACH_REMIND_HOURS", "48"))  # тишина до напоминания
 REPLY_PAUSE_MIN = int(os.environ.get("OUTREACH_REPLY_PAUSE_MIN", "8"))   # «печатает» перед ответом, сек
 REPLY_PAUSE_MAX = int(os.environ.get("OUTREACH_REPLY_PAUSE_MAX", "25"))
-SITE_CHECK_MAX = int(os.environ.get("OUTREACH_SITE_CHECK_MAX", "60"))  # ссылок к сайту за запуск
+QUEUE_V = 2  # поднять, если изменились правила отбора: очередь пересоберётся сразу
+PANEL_QUEUE = 500  # сколько человек из очереди показываем в панели
 LOCK_FILE = os.path.join(BASE, "outreach.lock")
 SKIP_PRESENCE = ("отказ", "зарегистрирован")  # реестр согласий: таким не пишем
+# агенты, чьи квартиры сайт сам берёт из их таблиц: с ними уже договорились
+SKIP_AUTHORS = {"real_estate_thai", "evgenia_rent_pattaya"}
 
 
 def _is_fresh(row) -> bool:
@@ -366,51 +369,101 @@ def _is_fresh(row) -> bool:
 
 
 # ─────────────────────── отбор кандидатов ───────────────────────
-def pick_candidates(contacted: dict, need: int, statuses: dict,
-                    dialogs: dict | None = None, consents: dict | None = None) -> list:
-    """До `need` объявлений из очереди, СВЕЖИЕ ПЕРВЫМИ: автору ещё не писали
-    (ни бот — contacted.json/dialogs.json, ни вручную — любой статус кроме «Нет»
-    в таблице), он не в «отказ»/«зарегистрирован», объявление 3 ч … 14 дней.
-    Один автор — один раз (берём его самое свежее объявление)."""
-    seen = set(contacted.get("authors", {}).keys()) | set((dialogs or {}).keys())
-    written = {k for k, v in (statuses or {}).items()
-               if str(v).strip() and str(v).strip() != ST_TODO}
+def _chunks(items: list, size: int = 150):
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
+
+
+def registered_on_site(site, nicks: list) -> set | None:
+    """Кто из них уже завёл аккаунт на сайте. Спрашиваем сайт напрямую: таблица
+    узнаёт об этом только ночью. None — сайт не ответил (тогда не пишем никому)."""
+    out = set()
+    for part in _chunks(sorted(set(nicks)), 500):
+        data = site.ask({"action": "registered", "nicks": part})
+        if not data:
+            return None
+        out |= {_norm_author(n) for n in data.get("registered") or []}
+    return out
+
+
+def _skip_sets(contacted: dict, statuses: dict, dialogs: dict | None, consents: dict | None):
+    """(кому уже писали, кому нельзя) — по таблице, реестру и памяти бота."""
+    written = set(contacted.get("authors", {})) | set(dialogs or {})
+    written |= {k for k, v in (statuses or {}).items()
+                if str(v).strip() and str(v).strip() != ST_TODO}
     blocked = {k for k, v in (consents or {}).items()
                if str(v).strip().lower() in SKIP_PRESENCE}
-    picked, used = [], set()
-    rows = outreach_queue.read_all()
+    return written, blocked | SKIP_AUTHORS
+
+
+def build_queue(site, contacted: dict, statuses: dict, dialogs: dict | None = None,
+                consents: dict | None = None) -> tuple:
+    """ВСЕ, кому можно написать: выкладывали объявление за MAX_AGE_DAYS дней,
+    не зарегистрированы на сайте, им ещё не писали, не «отказ», и хотя бы одно
+    их объявление сейчас в каталоге (берём самое свежее из таких).
+    Возвращает (очередь — свежие первыми, счётчики для панели); (None, {}) —
+    сайт не ответил."""
+    written, blocked = _skip_sets(contacted, statuses, dialogs, consents)
+    rows = [r for r in outreach_queue.read_all()
+            if _norm_author(r.get("author")) and r.get("link") and _is_fresh(r)]
     rows.sort(key=lambda r: str(r.get("date") or r.get("queued_at") or ""), reverse=True)
-    for row in rows:
-        a = _norm_author(row.get("author"))
-        if not a or a in seen or a in used or a in written or a in blocked:
-            continue
-        if not row.get("link") or not _is_fresh(row):
-            continue
-        used.add(a)
-        picked.append(row)
-        if len(picked) >= need:
-            break
-    return picked
+    authors = {_norm_author(r["author"]) for r in rows}
+    registered = registered_on_site(site, list(authors)) if authors else set()
+    if registered is None:
+        return None, {}
+    # «зарегистрирован» из реестра — тоже зарегистрированные, просто узнали раньше
+    registered |= {a for a in authors
+                   if str((consents or {}).get(a, "")).strip().lower() == "зарегистрирован"}
+    rest = authors - registered
+    skip_blocked = rest & blocked
+    skip_written = (rest - blocked) & written
+    ok = rest - skip_blocked - skip_written
+    live = live_on_site(site, [r for r in rows if _norm_author(r["author"]) in ok])
+    if live is None:
+        return None, {}
+    queue, used = [], set()
+    for r in live:
+        a = _norm_author(r["author"])
+        if a not in used:
+            used.add(a)
+            queue.append({"author": a, "link": r["link"], "listing_id": r["listing_id"],
+                          "date": r.get("date")})
+    return queue, {"authors": len(authors), "registered": len(registered),
+                   "written": len(skip_written), "blocked": len(skip_blocked),
+                   "no_card": len(ok - used), "queue": len(queue)}
 
 
-def live_on_site(site, rows: list) -> list:
+def next_from_queue(site, queue: list, contacted: dict, statuses: dict, dialogs: dict,
+                    consents: dict, need: int = 10) -> list:
+    """Первые `need` из готовой очереди, перепроверенные прямо сейчас: за час
+    человек мог зарегистрироваться, а объявление — уйти из каталога."""
+    written, blocked = _skip_sets(contacted, statuses, dialogs, consents)
+    top = [q for q in queue if q["author"] not in written | blocked][:need]
+    if not top:
+        return []
+    registered = registered_on_site(site, [q["author"] for q in top])
+    if registered is None:
+        return []
+    return live_on_site(site, [q for q in top if q["author"] not in registered]) or []
+
+
+def live_on_site(site, rows: list) -> list | None:
     """Оставляет только объявления, которые сейчас В КАТАЛОГЕ сайта, и
-    добавляет им listing_id (для ссылки на карточку). Сайт не ответил или
-    старая версия без номеров — пусто: без карточки первыми не пишем."""
-    if not rows:
-        return []
-    data = site.ask({"action": "states", "links": [r["link"] for r in rows], "ids": True})
-    if not data:
-        return []
-    states, ids = data.get("states") or {}, data.get("ids")
-    if ids is None:
-        _log("⚠ сайт не отдал номера объявлений (нужна новая версия сайта) — "
-             "первые письма пропускаю")
-        return []
+    добавляет им listing_id (для ссылки на карточку). None — сайт не ответил
+    или старая версия без номеров: без карточки первыми не пишем."""
     out = []
-    for r in rows:
-        if states.get(r["link"]) == "catalog" and ids.get(r["link"]):
-            out.append({**r, "listing_id": ids[r["link"]]})
+    for part in _chunks(rows):
+        data = site.ask({"action": "states", "links": [r["link"] for r in part], "ids": True})
+        if not data:
+            return None
+        states, ids = data.get("states") or {}, data.get("ids")
+        if ids is None:
+            _log("⚠ сайт не отдал номера объявлений (нужна новая версия сайта) — "
+                 "первые письма пропускаю")
+            return None
+        for r in part:
+            if states.get(r["link"]) == "catalog" and ids.get(r["link"]):
+                out.append({**r, "listing_id": ids[r["link"]]})
     return out
 
 
@@ -771,24 +824,33 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
     dl.apply_texts(cfg.get("texts"))
     cold_on, auto_on = bool(cfg["cold_on"]) and in_hours, bool(cfg["auto_on"])
 
-    # кандидаты на первое письмо — один раз на запуск, общие для аккаунтов.
-    # При выключенных письмах очередь для показа в панели обновляем раз в час.
+    # Очередь целиком собираем раз в час (и сразу после обновления бота), а перед
+    # отправкой перепроверяем её начало. Общая для аккаунтов.
     cands = []
-    shown_at = _parse_dt(state.get("queue_at"))
-    if cold_on or not shown_at or _now() - shown_at > timedelta(hours=1):
+    built_at = _parse_dt(state.get("queue_at"))
+    rebuild = (state.get("queue_v") != QUEUE_V or not built_at
+               or _now() - built_at > timedelta(hours=1))
+    if cold_on or rebuild:
         # таблица — источник правды «кому уже писали»; не прочиталась → не пишем
         statuses = sheet.read_statuses() if sheet else {}
         consents = sheet.read_consents() if sheet else {}
         if statuses is None or consents is None:
             _log("⚠ таблица не прочиталась — новых писем сейчас не шлю")
         else:
-            raw = pick_candidates(contacted, SITE_CHECK_MAX, statuses, dialogs, consents)
-            cands = live_on_site(site, raw)
-            state["queue_at"] = _now().isoformat()
-            _log(f"· свежих авторов в очереди: {len(raw)}, из них объявление в каталоге: {len(cands)}")
-        state["queue"] = [{"author": _norm_author(r["author"]), "link": r["link"],
-                           "listing_id": r["listing_id"], "date": r.get("date")}
-                          for r in cands[:40]]
+            if rebuild:
+                queue, counts = build_queue(site, contacted, statuses, dialogs, consents)
+                if queue is None:
+                    _log("⚠ сайт не ответил — очередь оставляю прежней")
+                else:
+                    state.update(queue=queue, queue_counts=counts, queue_v=QUEUE_V,
+                                 queue_at=_now().isoformat())
+                    _log(f"· очередь: авторов за {MAX_AGE_DAYS} дн. {counts['authors']}, "
+                         f"зарегистрированы {counts['registered']}, уже писали "
+                         f"{counts['written']}, отказ {counts['blocked']}, нет карточки "
+                         f"{counts['no_card']} → в очереди {counts['queue']}")
+            if cold_on:
+                cands = next_from_queue(site, state.get("queue") or [], contacted,
+                                        statuses, dialogs, consents)
     alive = set()
 
     if client_factory is None:
@@ -845,10 +907,21 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
 
             # 2. напоминания молчунам (их писем — в общий лимит и темп)
             job = None
+            waiting = [a for a, d in dialogs.items()
+                       if d.get("account") == acct_id and not d.get("test")
+                       and dl.due_reminder(d, _now(), REMIND_HOURS)]
+            joined = registered_on_site(site, waiting) if waiting else set()
             for author, dlg in dialogs.items():
                 if dlg.get("account") != acct_id or dlg.get("test"):
                     continue
                 due = dl.due_reminder(dlg, _now(), REMIND_HOURS)
+                if due and joined is None:
+                    continue  # сайт не ответил — напомним в следующий раз
+                if due and author in joined:
+                    _set(dlg, None, author, stage=dl.CLOSED,
+                         reason="зарегистрировался на сайте сам")
+                    _log(f"  · @{author}: уже зарегистрирован — не напоминаю")
+                    continue
                 if due == "silent":
                     _set(dlg, sheet, author, stage=dl.SILENT, status=dl.ST_SILENT)
                     _log(f"  · @{author}: молчит и после напоминания — «{dl.ST_SILENT}»")
@@ -970,7 +1043,8 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
                       "next_at": accounts[a].get("next_allowed_at"),
                       "paused_until": accounts[a].get("paused_until")}
                      for a in sessions if a in accounts],
-        "queue": state["queue"], "queue_at": state.get("queue_at"),
+        "queue": state["queue"][:PANEL_QUEUE], "queue_at": state.get("queue_at"),
+        "queue_total": len(state["queue"]), "queue_counts": state.get("queue_counts"),
         "in_hours": in_hours, "hours": HOURS,
     }
     # второй заход: отдать сделанное. Команды, пришедшие за это время, не
@@ -1009,13 +1083,12 @@ def dry_preview():
         s = Sheet()
         statuses, consents = s.read_statuses() or {}, s.read_consents() or {}
     print("🧪 ТЕСТ: никому не пишу, только показываю план.\n")
-    raw = pick_candidates(contacted, SITE_CHECK_MAX, statuses, dialogs, consents)
     from syncsite import Site
     site = Site()
-    live = live_on_site(site, raw) if site.ready else []
-    print(f"Свежих авторов в очереди: {len(raw)}; объявление в каталоге: {len(live)}")
-    for r in live[:15]:
-        print(f"  → @{_norm_author(r['author'])}  {r['link']}  → {dl.listing_url(r['listing_id'])}")
+    live, counts = build_queue(site, contacted, statuses, dialogs, consents) if site.ready else (None, {})
+    print(f"Отбор: {counts or 'сайт не ответил'}")
+    for r in (live or [])[:15]:
+        print(f"  → @{r['author']}  {r['link']}  → {dl.listing_url(r['listing_id'])}")
     print(f"\nАккаунтов: {len(_sessions())}; часы (Бангкок): {HOURS}; сейчас в окне: {within_hours()}")
     print(f"Темп: {MIN_GAP_MIN}–{MIN_GAP_MIN + GAP_JITTER_MIN} мин между письмами; в день "
           f"{DAILY_START} → +{WARMUP_STEP}/день → до {DAILY_MAX} на аккаунт")
