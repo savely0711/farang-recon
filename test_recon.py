@@ -420,6 +420,8 @@ seen, sent, marks = _run_post(['{"kind":"unclear"}', "не буду готови
 check("не разобрал и с фото → заготовка в ручную очередь",
       sent[0]["category_slug"] == "misc" and "не разобрал" in sent[0]["doubt"])
 s2 = _run_post(["поговорим?"], [])
+s3 = _run_post([_OK], _PIC, text="Продам пептиды Tirzepatide, 4500")
+check("табак и препараты — только через человека", "решите сами" in s3[1][0]["doubt"])
 check("болтовня без фото в ручную очередь не идёт", not s2[1] and s2[2])
 check("пост передан ИИ как данные, в рамке", "<post>" in s2[0][0])
 check("контакты из заготовки вычищены", "@ivan" not in sent[0]["description"] and "234" not in sent[0]["description"])

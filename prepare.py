@@ -111,6 +111,12 @@ PHOTO_MAX_SIDE = 1600       # px: больше на карточке всё ра
 PHOTO_QUALITY = 82
 ALBUM_WINDOW = 10           # на сколько сообщений вокруг искать соседей альбома
 
+# Табак и препараты: в списке запрещённого их нет, но сами не публикуем —
+# каждое такое объявление решает человек (22.12.2026).
+SENSITIVE = re.compile(r"сигарет|табак|айкос|iqos|\bстик(и|ов)\b|кальян|чапман|пептид|"
+                       r"ретатрутид|retatrutide|тирзепатид|tirzepatide|семаглутид|semaglutide|"
+                       r"оземпик|ozempic|мунджаро|mounjaro|bpc-?157|tb-?500|инъекци", re.I)
+
 LINK_RE = re.compile(r"^https://t\.me/([A-Za-z0-9_]+)/(\d+)/?$")
 
 
@@ -299,6 +305,9 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
             card, doubt = manual_card(text), f"ИИ не разобрал пост ({why[:80]})"
     if not card["ok"]:
         return fail(card["reason"])
+
+    if SENSITIVE.search(f"{card['title']} {text}"):
+        doubt = "табак или препараты — решите сами" + (f"; {doubt}" if doubt else "")
 
     # Без фото больше не бросаем: сайт положит такое в ручную очередь.
     if photos is None:
