@@ -21,7 +21,7 @@ from sheets import Sheet  # noqa: E402
 from syncsite import Site  # noqa: E402
 
 RANK = {"review": 0, "off": 1, "gone": 2}
-NAME = {"review": "ЖДЁТ ПРОВЕРКИ в админке", "off": "СНЯТО с сайта", "gone": "НЕ ДОШЛО до сайта"}
+NAME = {"review": "ЖДЁТ ПРОВЕРКИ в админке", "off": "СНЯТО с сайта", "gone": "НА САЙТЕ НЕТ (не дошло или удалено)"}
 
 
 def outcomes() -> dict:
@@ -36,7 +36,7 @@ def outcomes() -> dict:
             if m:
                 link = m.group(1)
                 out[link] = "подготовка оборвалась"
-            elif link and line.strip()[:1] in "⛔🚫↩👤🕓✅⚠" and "снимок" not in line:
+            elif link and line.strip() and line.strip()[0] in "⛔🚫↩👤🕓✅":
                 out[link] = line.strip()[1:].strip(" \ufe0f")[:90]
     return out
 
