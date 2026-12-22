@@ -230,7 +230,7 @@ import build  # noqa: E402
 
 class _FakeResp:
     def __init__(self, text):
-        self.content = [types.SimpleNamespace(text=text)]
+        self.content = [types.SimpleNamespace(text=text, type="text")]
 
 
 def fake_ai(answer):
@@ -369,6 +369,66 @@ check("чужая ссылка отбрасывается",
       not prepare.LINK_RE.match("https://example.com/g/7"))
 check("приватная ссылка (t.me/c/...) не берётся",
       not prepare.LINK_RE.match("https://t.me/c/1234567/89"))
+
+# ─────────────── непонятные посты не теряем (22.12.2026) ───────────────
+print("\n6а. Непонятный пост: фото → ручная очередь")
+import asyncio  # noqa: E402
+
+
+def _run_post(answers, photos, text="Продам за 8000₽ @ivan +66 81 234 5678", site_errors=()):
+    """Прогон process_row с поддельными Telegram, ИИ и сайтом."""
+    seen, sent, marks = [], [], []
+    left = list(answers)
+
+    def create(**kw):
+        seen.append(kw["messages"][0]["content"])
+        a = left.pop(0)
+        if isinstance(a, Exception):
+            raise a
+        return _FakeResp(a)
+    build._client = types.SimpleNamespace(messages=types.SimpleNamespace(create=create))
+
+    async def collect(*a):
+        return photos
+
+    class C:
+        async def get_entity(self, c):
+            return c
+
+        async def get_messages(self, e, ids=None):
+            return types.SimpleNamespace(message=text)
+    errs = list(site_errors)
+
+    def send(p):
+        sent.append(p)
+        return {"ok": False, "error": errs.pop(0)} if errs else {"ok": True, "verdict": "review"}
+    sheet = types.SimpleNamespace(set_site_fail=lambda l, r: marks.append(r),
+                                  set_site_result=lambda *a: marks.append(a[1]))
+    from collections import Counter
+    prepare.DRY, prepare._collect_photos = False, collect
+    asyncio.run(prepare.process_row(C(), types.SimpleNamespace(send=send), sheet,
+                                    {"link": "https://t.me/g/1", "nick": "ivan"}, Counter(), {}))
+    return seen, sent, marks
+
+
+_PIC = [{"data": "QUJD", "ext": "jpg", "phash": None}]
+_OK = '{"kind":"offer","title":"Кресло","description":"x","price_thb":500,"category":"furniture"}'
+seen, sent, marks = _run_post(['{"kind":"unclear"}', _OK], _PIC)
+check("второй раз спросили вместе с фото", len(seen) == 2 and seen[1][0]["type"] == "image")
+check("распознано по фото → на проверку человеку", sent[0]["title"] == "Кресло" and sent[0]["doubt"])
+seen, sent, marks = _run_post(['{"kind":"unclear"}', "не буду готовить"], _PIC)
+check("не разобрал и с фото → заготовка в ручную очередь",
+      sent[0]["category_slug"] == "misc" and "не разобрал" in sent[0]["doubt"])
+check("контакты из заготовки вычищены", "@ivan" not in sent[0]["description"] and "234" not in sent[0]["description"])
+seen, sent, marks = _run_post(['{"kind":"no"}'], _PIC)
+check("«куплю/ищу» по-прежнему отсеиваем без второго запроса", len(seen) == 1 and not sent)
+seen, sent, marks = _run_post([RuntimeError("нет кредитов")], _PIC)
+check("сбой ИИ — не в ручную очередь", not sent and marks)
+seen, sent, marks = _run_post([_OK], _PIC, site_errors=["category"])
+check("раздел не сошёлся → misc на проверку", sent[1]["category_slug"] == "misc" and sent[1]["doubt"])
+seen, sent, marks = _run_post([_OK], _PIC)
+check("обычный пост идёт как раньше, без сомнений", len(sent) == 1 and not sent[0]["doubt"])
+
 
 # ─────────────── phash.py (отпечаток картинки) ───────────────
 print("\n7. Отпечаток картинки (phash.py)")

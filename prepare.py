@@ -72,7 +72,7 @@ from tgclient import tg_client
 from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
-from build import build_listing
+from build import build_listing, manual_card
 from phash import fingerprint
 from sheets import SITE_LIVE, SITE_REVIEW, Sheet
 
@@ -284,11 +284,24 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
         return fail("в посте нет текста")
 
     card = build_listing(text, schema, allow_no_price=True)
+    photos, doubt = None, ""
+    if card.get("unclear"):
+        # Похоже на предложение, но по тексту не понять — смотрим вместе с фото.
+        why = card["reason"]
+        photos = await _collect_photos(client, entity, msg)
+        jpgs = [p["data"] for p in photos if p["ext"] == "jpg"]
+        if jpgs:
+            card = build_listing(text, schema, allow_no_price=True, photos=jpgs)
+        if card["ok"]:
+            doubt = "что продают, ИИ понял по фото"
+        elif card.get("unclear"):
+            card, doubt = manual_card(text), f"ИИ не разобрал пост ({why[:80]})"
     if not card["ok"]:
         return fail(card["reason"])
 
     # Без фото больше не бросаем: сайт положит такое в ручную очередь.
-    photos = await _collect_photos(client, entity, msg)
+    if photos is None:
+        photos = await _collect_photos(client, entity, msg)
 
     price = (
         "даром" if card["is_free"]
@@ -301,13 +314,14 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
     attrs = card.get("attrs") or {}
     marks = f" · признаков: {len(attrs)}" if attrs else ""
     print(f"    «{card['title']}» · {what}{where} · {price} · "
-          f"фото: {len(photos)}{marks}")
+          f"фото: {len(photos)}{marks}"
+          + (f" · НА ПРОВЕРКУ: {doubt}" if doubt else ""))
 
     if DRY:
         stats["dry"] += 1
         return
 
-    res = site.send({
+    payload = {
         "source_url": link,
         "author_username": nick,
         "title": card["title"],
@@ -321,7 +335,13 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
         "attrs": attrs,
         "photos": photos,
         "auto": True,
-    })
+        "doubt": doubt,
+    }
+    res = site.send(payload)
+    if not res.get("ok") and res.get("error") == "category":
+        # раздел не сошёлся с сайтом — пусть человек выберет сам
+        res = site.send({**payload, "category_slug": "misc", "subcategory_slug": None,
+                         "attrs": {}, "doubt": doubt or "раздел не определён"})
 
     if not res.get("ok"):
         return fail(f"сайт отказал: {res.get('error')}")

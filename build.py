@@ -18,6 +18,7 @@ classify.py отвечает на вопрос «это объявление и 
 """
 import json
 import os
+import re
 
 from dotenv import load_dotenv
 
@@ -73,11 +74,23 @@ _SYSTEM = (
     "следуют из текста поста. Ключи и значения брать РОВНО те, что даны "
     "(для select — value, для multiselect — список value, для чисел — "
     "число без единиц). Чего в посте нет — не выдумывай, просто пропусти.\n"
-    "- ok: false, если это НЕ объявление о продаже/аренде/услуге (болтовня, "
-    "«куплю», «ищу», отзыв), либо если из поста невозможно понять, что "
-    "продаётся. В этом случае остальные поля можно оставить пустыми.\n\n"
-    "Ответь ТОЛЬКО JSON, без пояснений:\n"
-    '{"ok": bool, "title": "…", "description": "…", "price_thb": number|null, '
+    "- kind: одно из трёх:\n"
+    "  «offer» — человек что-то ПРЕДЛАГАЕТ: продаёт, сдаёт, отдаёт, оказывает "
+    "услугу. Сюда же: распродажа многих вещей сразу (title — общий, например "
+    "«Распродажа мебели»), уроки и курсы, домашняя еда, сайты и цифровые "
+    "товары, билеты, экскурсии и мероприятия с оплатой. Короткий или "
+    "небрежный текст — не повод отказывать.\n"
+    "  «unclear» — видно, что продают или предлагают, но ЧТО именно, из "
+    "текста не понять («Продам за 500», «всё за 400 бат»).\n"
+    "  «no» — не предложение: «куплю», «ищу», «нужен мастер/водитель», "
+    "вопрос, болтовня, отзыв, новость. Остальные поля можно оставить пустыми.\n"
+    "- category «other» не выбирай для предложений: не подходит ничего — "
+    "бери «misc» для вещей и «services» для услуг.\n"
+    "- Если к посту приложены фотографии — определи по ним, что предлагают. "
+    "Пиши только то, что ясно видно; марку и состояние не угадывай.\n\n"
+    "Ответь ТОЛЬКО JSON, без пояснений, даже если пост странный, неразборчивый "
+    "или запрещённый (проверка на запрещённое — отдельный шаг):\n"
+    '{"kind": "offer"|"unclear"|"no", "title": "…", "description": "…", "price_thb": number|null, '
     '"is_free": bool, "is_negotiable": bool, "category": "slug", '
     '"subcategory": "slug"|null, "district": "slug"|null, "attrs": {}}'
 )
@@ -143,18 +156,22 @@ def _get_client() -> Anthropic:
 
 
 def build_listing(text: str, schema: dict | None = None,
-                  allow_no_price: bool = False) -> dict:
+                  allow_no_price: bool = False,
+                  photos: list | None = None) -> dict:
     """
     Готовит карточку из текста поста.
 
     Возвращает {'ok': bool, 'reason': str, 'title', 'description',
                 'price_thb', 'is_free', 'is_negotiable', 'category'}.
     При любом сбое возвращает ok=False с причиной — прогон не роняем никогда.
+    unclear=True в отказе: пост похож на предложение, но не разобран — стоит
+    повторить с фотографиями (photos — снимки в base64), а не вышло и так —
+    отдать человеку (manual_card), но не выбрасывать.
     """
     fail = {"ok": False, "reason": "", "title": "", "description": "",
             "price_thb": None, "is_free": False, "is_negotiable": False,
             "category": "other", "subcategory": None, "district": None,
-            "attrs": {}}
+            "attrs": {}, "unclear": False}
 
     text = (text or "").strip()
     if not text:
@@ -167,26 +184,35 @@ def build_listing(text: str, schema: dict | None = None,
             thinking={"type": "disabled"},
             max_tokens=3000,
             system=_SYSTEM + _schema_hint(schema or {}),
-            messages=[{"role": "user", "content": text[:6000]}],
+            messages=[{"role": "user", "content": _content(text, photos)}],
         )
         # Обрыв по лимиту токенов даёт неполный JSON — ловим это отдельно,
         # чтобы в логе было видно причину, а не общее «нет JSON в ответе».
         if getattr(resp, "stop_reason", None) == "max_tokens":
-            return {**fail, "reason": "пост слишком длинный, ИИ не уложился в ответ"}
+            return {**fail, "unclear": True,
+                    "reason": "пост слишком длинный, ИИ не уложился в ответ"}
         data = _extract_json("".join(b.text for b in resp.content if getattr(b, "type", "") == "text"))
     except Exception as e:  # noqa: BLE001
-        return {**fail, "reason": f"ИИ не ответил: {e}"}
+        # Ответ есть, но не по форме — это про пост, его посмотрит человек.
+        # Сбой самого ИИ (сеть, нет кредитов) — не про пост: в ручную очередь не шлём.
+        return {**fail, "unclear": isinstance(e, ValueError),
+                "reason": f"ИИ не ответил: {e}"}
 
-    if not data.get("ok"):
+    # старый ответ {"ok": bool} тоже понимаем
+    kind = data.get("kind") or ("offer" if data.get("ok") else "no")
+    if kind == "no":
         return {**fail, "reason": "ИИ: это не объявление о продаже"}
+    if kind != "offer":
+        return {**fail, "unclear": True, "reason": "ИИ не понял, что предлагают"}
 
     title = str(data.get("title") or "").strip()[:120]
     if not title:
-        return {**fail, "reason": "ИИ не смог составить заголовок"}
+        return {**fail, "unclear": True, "reason": "ИИ не смог составить заголовок"}
 
     category = data.get("category")
     if category in SKIP_CATEGORIES or not category:
-        return {**fail, "reason": f"категория «{category}» на сайт не идёт"}
+        return {**fail, "unclear": bool(data.get("kind")),
+                "reason": f"категория «{category}» на сайт не идёт"}
 
     price = data.get("price_thb")
     if price is not None:
@@ -236,6 +262,29 @@ def build_listing(text: str, schema: dict | None = None,
         "district": str(district).strip() if district else None,
         "attrs": attrs,
     }
+
+
+def _content(text: str, photos: list | None):
+    """Что отправить ИИ: просто текст или текст с парой снимков."""
+    if not photos:
+        return text[:6000]
+    return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                         "data": p}} for p in photos[:2]] + [
+        {"type": "text", "text": f"Текст поста:\n{text[:6000]}"}]
+
+
+_CONTACTS = re.compile(r"https?://\S+|t\.me/\S+|@\w{4,}|\+?\d[\d\s()\-]{8,}\d")
+
+
+def manual_card(text: str) -> dict:
+    """Карточка-заготовка для поста, который ИИ не осилил: уходит ТОЛЬКО в
+    ручную очередь, человек поправит заголовок и раздел или удалит."""
+    clean = _CONTACTS.sub("", text or "").strip()
+    first = re.sub(r"\s+", " ", clean.split("\n", 1)[0]).strip(" .,!—-")
+    return {"ok": True, "reason": "", "title": first[:80] or "Объявление из Telegram",
+            "description": clean[:4000], "price_thb": None, "is_free": False,
+            "is_negotiable": False, "category": "misc", "subcategory": None,
+            "district": None, "attrs": {}, "unclear": False}
 
 
 if __name__ == "__main__":  # ручная проверка: python3 build.py "текст поста"
