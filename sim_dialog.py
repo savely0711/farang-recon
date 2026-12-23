@@ -60,6 +60,7 @@ class World:
         self.notes = []       # уведомления Савелию
         self.privacy = set()
         self.flood_accts = set()
+        self.spambot = "Good news, no limits are currently applied to your account."
 
     def uid(self, nick):
         return self.users.setdefault(nick, 1000 + len(self.users))
@@ -116,6 +117,11 @@ class FakeClient:
 
     async def send_message(self, ent, text):
         nick = self._nick(ent)
+        if nick == ob.SPAMBOT:
+            m = W.add(self.acct, nick, True, text)
+            if W.spambot:
+                W.add(self.acct, nick, False, W.spambot)
+            return m
         if nick == "savely_k":
             W.notes.append(text)
             return Msg(0, True, text)
@@ -381,6 +387,31 @@ tick(6); run()
 st = ob._load_json(ob.STATE_FILE, {})["accounts"]["1"]
 check(st.get("paused_until") and st.get("started") == ob._bkk_today(), "аккаунт 1 на паузе, разгон с нуля")
 check(any("ограничил" in n for n in W.notes[notes:]), "уведомление о бане")
+acc1 = lambda: next(a for a in SITE.info["accounts"] if a["id"] == "1")  # noqa: E731
+check(acc1()["block"]["kind"] == "peerflood" and acc1()["block"]["hours"] == 6
+      and acc1()["spambot"]["verdict"] == "free", "в панели — причина, время отказа и ответ @SpamBot")
+old = {"peerflood_streak": 2, "paused_until": (CLOCK[0] + timedelta(hours=20)).isoformat()}
+old["pf_pause_end"] = old["paused_until"]
+check(ob.block_info(old)["at"] == (CLOCK[0] - timedelta(hours=4)).isoformat(),
+      "старая пауза без записанной причины: время отказа посчитано")
+streak = ob._load_json(ob.STATE_FILE, {})["accounts"]["1"]["peerflood_streak"]
+W.spambot = "Ваш аккаунт ограничен до 24 Dec 2026."
+c = SITE.cmd("resume", "acc:1", "1"); tick(3); run()
+check(not SITE.done[c]["ok"] and acc1()["block"], "Telegram подтвердил ограничение — пауза осталась")
+W.spambot = ""
+c = SITE.cmd("resume", "acc:1", "1"); tick(3); run()
+check(not SITE.done[c]["ok"] and acc1()["block"], "@SpamBot молчит — пауза осталась")
+W.spambot = "Ваш аккаунт свободен от каких-либо ограничений."
+W.flood_accts.clear()
+c = SITE.cmd("resume", "acc:1", "1"); tick(3); run()
+check(SITE.done[c]["ok"] and acc1()["block"] is None, "ограничений нет — пауза снята")
+a = {"peerflood_streak": 2, "paused_until": "x", "pf_pause_end": (CLOCK[0] + timedelta(hours=20)).isoformat()}
+asyncio.run(ob.resume_account(FakeClient("s1"), a))
+check(ob.peerflood_streak(a) == (3, False), "запустили раньше срока и снова отказ — пауза длиннее, а не с начала")
+s_all = ob._load_json(ob.STATE_FILE, {})  # дальше прогон ждёт короткую паузу
+s_all["accounts"]["1"].update(peerflood_streak=1, paused_until=(CLOCK[0] + timedelta(hours=6)).isoformat(),
+                              pf_pause_end=(CLOCK[0] + timedelta(hours=6)).isoformat())
+ob._save_json(ob.STATE_FILE, s_all)
 W.flood_accts.clear()
 
 print("\n8) Дневной лимит с разгоном")

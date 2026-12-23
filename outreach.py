@@ -515,7 +515,77 @@ def _ban_pause(acct: dict) -> tuple:
     acct["paused_until"] = until.isoformat()
     acct["pf_pause_end"] = until.isoformat()
     acct["started"] = _bkk_today()  # дневной лимит снова с DAILY_START
+    acct["block"] = {"kind": "peerflood", "at": _now().isoformat(), "hours": hours}
     return streak, hours, until, restarted
+
+
+def block_info(acct: dict) -> dict | None:
+    """Почему аккаунт стоит — для панели. У пауз, поставленных до 23.12.2026,
+    причина не записана: время отказа считаем от конца паузы."""
+    until = _parse_dt(acct.get("paused_until"))
+    if not until or _now() >= until:
+        return None
+    if acct.get("block"):
+        return acct["block"]
+    streak = int(acct.get("peerflood_streak") or 0)
+    if streak and acct.get("pf_pause_end") == acct.get("paused_until"):
+        hours = PF_STEPS_HOURS[min(streak, len(PF_STEPS_HOURS)) - 1]
+        return {"kind": "peerflood", "hours": hours,
+                "at": (until - timedelta(hours=hours)).isoformat()}
+    return None
+
+
+SPAMBOT = "SpamBot"  # официальный бот Telegram: говорит, ограничен ли аккаунт
+
+
+def read_spambot(text: str) -> str:
+    """free — ограничений нет, limited — есть, unknown — ответ не разобрали."""
+    t = (text or "").lower()
+    if "no limits are currently" in t or "свободен от" in t:
+        return "free"
+    if "limited" in t or "ограничен" in t:
+        return "limited"
+    return "unknown"
+
+
+async def ask_spambot(client, acct: dict) -> dict:
+    """Спросить у @SpamBot, есть ли на аккаунте ограничение. Ответ — в панель."""
+    sent = await client.send_message(SPAMBOT, "/start")
+    text = ""
+    for _ in range(8):
+        await asyncio.sleep(2)
+        msgs = await client.get_messages(SPAMBOT, limit=5, min_id=getattr(sent, "id", 0) or 0)
+        got = [m for m in msgs or [] if not getattr(m, "out", False) and (m.message or "").strip()]
+        if got:
+            text = max(got, key=lambda m: m.id).message.strip()
+            break
+    acct["spambot"] = {"at": _now().isoformat(), "text": text[:600],
+                       "verdict": read_spambot(text) if text else "unknown"}
+    _log(f"  🔎 @SpamBot: {acct['spambot']['verdict']} — {text[:120] or 'не ответил'}")
+    return acct["spambot"]
+
+
+async def try_spambot(client, acct: dict) -> None:
+    """То же сразу после отказа Telegram; не вышло — работу не ломаем."""
+    try:
+        await ask_spambot(client, acct)
+    except Exception as e:  # noqa: BLE001
+        _log(f"  (не смог спросить @SpamBot: {type(e).__name__}: {e})")
+
+
+async def resume_account(client, acct: dict) -> None:
+    """«Проверить и запустить» из панели: паузу снимаем, только если Telegram
+    сам говорит, что ограничений нет. Счёт отказов подряд НЕ обнуляем."""
+    got = await ask_spambot(client, acct)
+    if got["verdict"] == "limited":
+        raise ValueError("Telegram подтвердил ограничение — пауза остаётся")
+    if got["verdict"] != "free":
+        raise ValueError("@SpamBot не дал понятного ответа — пауза остаётся")
+    acct["paused_until"] = None
+    acct["block"] = None
+    # пауза закончилась сейчас: новый отказ в ближайшие сутки — «подряд»
+    if acct.get("pf_pause_end"):
+        acct["pf_pause_end"] = _now().isoformat()
 
 
 async def _entity(client, peers: dict, author: str, acct_id: str):
@@ -636,6 +706,7 @@ async def handle_replies(client, acct_id: str, acct: dict, dialogs: dict, peers:
             streak, hours, until, _ = _ban_pause(acct)
             _log(f"  🚫 аккаунт {acct_id}: PeerFlood при ответе — пауза {hours} ч")
             _undo(dlg, rec, was, shown, incoming)
+            await try_spambot(client, acct)
             break
         except Exception as e:  # noqa: BLE001
             _log(f"  ⚠ @{author}: ответ не ушёл ({type(e).__name__}: {e}) — отдаю Савелию")
@@ -707,6 +778,9 @@ async def run_commands(client, acct_id: str, acct: dict, dialogs: dict, peers: d
         if kind == "test":
             if not first_acct:
                 continue
+        elif kind == "resume":
+            if payload != acct_id:
+                continue
         elif dlg is None:
             panel.begin(cmd)
             panel.result(cmd, False, "бот не знает такого диалога")
@@ -723,6 +797,8 @@ async def run_commands(client, acct_id: str, acct: dict, dialogs: dict, peers: d
                 await first_message(client, acct_id, acct, entity, author,
                                     {"link": dl.listing_url(payload), "listing_id": payload},
                                     dialogs, None, None, test=True)
+            elif kind == "resume":
+                await resume_account(client, acct)
             elif kind == "text":
                 entity = await _entity(client, peers, author, acct_id)
                 await _say(client, entity, dlg, payload, who="me")
@@ -745,9 +821,11 @@ async def run_commands(client, acct_id: str, acct: dict, dialogs: dict, peers: d
             _log(f"  🖐 панель: {kind} → @{author}")
         except PeerFloodError:
             _, hours, _, _ = _ban_pause(acct)
+            await try_spambot(client, acct)
             panel.result(cmd, False, f"Telegram ограничил аккаунт, пауза {hours} ч")
         except Exception as e:  # noqa: BLE001
-            panel.result(cmd, False, f"{type(e).__name__}: {e}")
+            panel.result(cmd, False, str(e) if kind == "resume" and isinstance(e, ValueError)
+                         else f"{type(e).__name__}: {e}")
             _log(f"  ⚠ панель: {kind} → @{author} не вышло ({type(e).__name__}: {e})")
         n += 1
         save()
@@ -909,7 +987,7 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
             if pu and _now() < pu:
                 _log(f"⏸ аккаунт {acct_id} на паузе до {pu.isoformat()} — первым не пишу")
                 continue
-            acct["paused_until"] = None
+            acct["paused_until"] = acct["block"] = None
             left = gap_left_min(acct)
             if left:
                 _log(f"⏱ аккаунт {acct_id}: следующее письмо через {left} мин")
@@ -976,6 +1054,8 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
                 except FloodWaitError as e:
                     until = _now() + timedelta(seconds=e.seconds + 30)
                     acct["paused_until"] = until.isoformat()
+                    acct["block"] = {"kind": "floodwait", "at": _now().isoformat(),
+                                     "hours": round(e.seconds / 3600, 1)}
                     _log(f"⏳ аккаунт {acct_id}: FloodWait {e.seconds}с — пауза до {until.isoformat()}")
                     if e.seconds >= 600:
                         await notify(client, (
@@ -986,6 +1066,7 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
                     streak, hours, until, restarted = _ban_pause(acct)
                     _log(f"🚫 аккаунт {acct_id}: PeerFlood, подряд {streak}-й раз — пауза "
                          f"{hours} ч, разгон с {DAILY_START}/день заново")
+                    await try_spambot(client, acct)
                     await notify(client, (
                         f"⚠️ Фаранг-рассылка: Telegram ограничил аккаунт {acct_id} "
                         f"(сообщения незнакомым), подряд {streak}-й раз.\nПауза {hours} ч — до "
@@ -1055,7 +1136,9 @@ async def send_all(ai_call=None, client_factory=None, site=None, sheet=None,
                       "sent_today": accounts[a].get("sent_today", 0),
                       "cap": _cap_today(accounts[a]),
                       "next_at": accounts[a].get("next_allowed_at"),
-                      "paused_until": accounts[a].get("paused_until")}
+                      "paused_until": accounts[a].get("paused_until"),
+                      "block": block_info(accounts[a]),
+                      "spambot": accounts[a].get("spambot")}
                      for a in sessions if a in accounts],
         "queue": state["queue"][:PANEL_QUEUE], "queue_at": state.get("queue_at"),
         "queue_total": len(state["queue"]), "queue_counts": state.get("queue_counts"),
