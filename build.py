@@ -27,6 +27,7 @@ load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 from anthropic import Anthropic  # noqa: E402
 
 from categories import CATEGORY_LIST_FOR_PROMPT  # noqa: E402
+from channels import CITIES, DEFAULT_CITY  # noqa: E402
 from classify import _extract_json  # noqa: E402
 
 _MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
@@ -42,8 +43,8 @@ SKIP_CATEGORIES = {"other"}
 SERVICES_NO_PRICE = os.environ.get("SERVICES_NO_PRICE", "1") != "0"
 
 _SYSTEM = (
-    "Ты готовишь карточку объявления для площадки объявлений в Паттайе "
-    "(Таиланд) из поста, который продавец опубликовал в Telegram-барахолке. "
+    "Ты готовишь карточку объявления для площадки объявлений в Таиланде "
+    "из поста, который продавец опубликовал в Telegram-барахолке. "
     "Продавец разрешил нам разместить его объявление у себя.\n\n"
     "Доступные категории (выбери ровно один slug):\n"
     f"{CATEGORY_LIST_FOR_PROMPT}\n\n"
@@ -68,7 +69,7 @@ _SYSTEM = (
     "бери ближайшую по смыслу; в услугах последнее средство — «Другие "
     "услуги» (services-other), в вещах — «Разное» (misc). null оставляй "
     "только если в списке нет НИ ОДНОЙ подкатегории нужного раздела.\n"
-    "- district: район Паттайи из списка ниже (slug), если он назван или "
+    "- district: район из списка ниже (slug), если он назван или "
     "однозначно понятен из поста. Не уверен — null. НЕ УГАДЫВАЙ.\n"
     "- attrs: объект с признаками из списка ниже — только те, что явно "
     "следуют из текста поста. Ключи и значения брать РОВНО те, что даны "
@@ -120,7 +121,7 @@ def _schema_hint(schema: dict) -> str:
 
     dists = schema.get("districts") or []
     if dists:
-        lines.append("\nРАЙОНЫ ПАТТАЙИ (поле district):")
+        lines.append("\nРАЙОНЫ (поле district):")
         lines.append(", ".join(f"{d['slug']} — {d['name']}" for d in dists))
 
     attrs = schema.get("attrs") or {}
@@ -148,6 +149,15 @@ def _schema_hint(schema: dict) -> str:
     return "\n".join(lines)
 
 
+def _city_hint(city: str) -> str:
+    """Город группы: по нему ИИ понимает, из какого города брать район."""
+    name = CITIES.get(city, CITIES[DEFAULT_CITY])
+    return (f"\n\nГОРОД ПОСТА: {name} — пост из местной группы. Район выбирай "
+            "только этого города; район другого города — лишь если в посте прямо "
+            "сказано, что товар находится там. В списке районы без названия "
+            "города — это Паттайя.")
+
+
 def _get_client() -> Anthropic:
     global _client
     if _client is None:
@@ -157,7 +167,8 @@ def _get_client() -> Anthropic:
 
 def build_listing(text: str, schema: dict | None = None,
                   allow_no_price: bool = False,
-                  photos: list | None = None) -> dict:
+                  photos: list | None = None,
+                  city: str = DEFAULT_CITY) -> dict:
     """
     Готовит карточку из текста поста.
 
@@ -183,7 +194,7 @@ def build_listing(text: str, schema: dict | None = None,
             # Haiku 5.5 по умолчанию «думает» перед ответом — для разбора не нужно, лишние токены
             thinking={"type": "disabled"},
             max_tokens=3000,
-            system=_SYSTEM + _schema_hint(schema or {}),
+            system=_SYSTEM + _schema_hint(schema or {}) + _city_hint(city),
             messages=[{"role": "user", "content": _content(text, photos)}],
         )
         # Обрыв по лимиту токенов даёт неполный JSON — ловим это отдельно,

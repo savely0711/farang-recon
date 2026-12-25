@@ -73,6 +73,7 @@ from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
 from build import build_listing, manual_card
+from channels import city_arg, city_of, is_on
 from phash import fingerprint
 from sheets import SITE_LIVE, SITE_REVIEW, Sheet
 
@@ -102,6 +103,11 @@ for _a in _ARGS:
         MAX_AGE_DAYS = int(_a[1:])
 # «norealty» — не трогать таблицу недвижимости в этом прогоне
 WITH_REALTY = "norealty" not in _ARGS
+# «phuket» — только группы Пхукета, включая ещё не включённые в расписание
+CITY = city_arg(_ARGS)
+if CITY:
+    WITH_REALTY = False
+QUEUE_MAX = 10000   # очередь читаем целиком: по городу отбираем уже здесь
 
 REALTY_DONE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "realty_done.json")
@@ -286,11 +292,12 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
     if not msg:
         return fail("пост удалён или недоступен")
 
+    city = city_of(channel)
     text = msg.message or ""
     if not text.strip():
         return fail("в посте нет текста")
 
-    card = build_listing(text, schema, allow_no_price=True)
+    card = build_listing(text, schema, allow_no_price=True, city=city)
     photos, doubt = None, ""
     if card.get("unclear"):
         # Похоже на предложение, но по тексту не понять — смотрим вместе с фото.
@@ -298,7 +305,8 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
         photos = await _collect_photos(client, entity, msg)
         jpgs = [p["data"] for p in photos if p["ext"] == "jpg"]
         if jpgs:
-            card = build_listing(text, schema, allow_no_price=True, photos=jpgs)
+            card = build_listing(text, schema, allow_no_price=True, photos=jpgs,
+                                 city=city)
         if card["ok"]:
             doubt = "что продают, ИИ понял по фото"
         elif card.get("unclear") and jpgs:
@@ -324,6 +332,7 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
     where = f" · {card['district']}" if card.get("district") else ""
     attrs = card.get("attrs") or {}
     marks = f" · признаков: {len(attrs)}" if attrs else ""
+    where = f" · {city}{where}"
     print(f"    «{card['title']}» · {what}{where} · {price} · "
           f"фото: {len(photos)}{marks}"
           + (f" · НА ПРОВЕРКУ: {doubt}" if doubt else ""))
@@ -343,6 +352,7 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
         "category_slug": card["category"],
         "subcategory_slug": card.get("subcategory"),
         "district_slug": card.get("district"),
+        "city_slug": city,
         "attrs": attrs,
         "photos": photos,
         "auto": True,
@@ -383,6 +393,13 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
     sheet.set_site_result(link, SITE_REVIEW, why)
 
 
+def _wanted(row: dict) -> bool:
+    """Подходит ли строка этому прогону: по городу или по включённым группам."""
+    m = LINK_RE.match(row.get("link") or "")
+    channel = m.group(1) if m else ""
+    return city_of(channel) == CITY if CITY else is_on(channel)
+
+
 def _single_run_lock():
     """Не даём двум прогонам идти одновременно: длинная выкладка (сотни
     постов) может не успеть до следующего запуска по расписанию."""
@@ -409,10 +426,11 @@ async def main() -> int:
     if DRY:
         print("🧪 ТЕСТОВЫЙ РЕЖИМ (dry): на сайт не шлю, таблицу не правлю.")
 
-    rows = sheet.read_todo(limit=LIMIT, days=MAX_AGE_DAYS)
+    rows = sheet.read_todo(limit=QUEUE_MAX, days=MAX_AGE_DAYS)
     if rows is None:
         print("⛔ очередь из таблицы прочитать не удалось — стоп (ничего не делаю).")
         return 1
+    rows = [r for r in rows if _wanted(r)][:LIMIT]
     jobs = [(r, sheet) for r in rows]
 
     # Недвижимость из отдельной таблицы (агентства). Чёрный список общий —

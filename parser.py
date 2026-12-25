@@ -34,10 +34,12 @@
 
 Работаем АККУРАТНО (правило Направления 3): медленное чтение с паузами,
 никому не пишем, не более одного нового вступления в группу за запуск.
-Запуск:  python3 parser.py
+Запуск:  python3 parser.py          — все включённые группы
+         python3 parser.py phuket   — только группы Пхукета
 """
 import asyncio
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 
 from dotenv import load_dotenv
@@ -52,7 +54,7 @@ from tgclient import tg_client
 from phash import fingerprint
 import outreach_queue
 import state
-from channels import CHANNELS
+from channels import DEFAULT_CITY, city_arg, pick
 from classify import classify, is_ad_candidate
 
 load_dotenv()
@@ -168,6 +170,8 @@ def _realty_row(msg, ch: dict, author, text: str, username: str):
 async def process_channel(client, sheet, ch: dict, joins_left: list, persist: bool,
                           realty=None):
     username = ch["username"]
+    if ch.get("city", DEFAULT_CITY) != DEFAULT_CITY:
+        realty = None   # таблица недвижимости — только про Паттайю
     print(f"\n📂 Канал @{username} ({ch['title']})")
 
     try:
@@ -194,9 +198,10 @@ async def process_channel(client, sheet, ch: dict, joins_left: list, persist: bo
         kwargs = {"min_id": last_id, "reverse": True}
         print(f"  читаю новые посты после id {last_id}")
     else:
-        since = datetime.now(timezone.utc) - timedelta(days=FIRST_RUN_DAYS)
+        first_days = ch.get("first_days", FIRST_RUN_DAYS)
+        since = datetime.now(timezone.utc) - timedelta(days=first_days)
         kwargs = {"offset_date": since, "reverse": True}
-        print(f"  первый заход: посты за последние {FIRST_RUN_DAYS} дней")
+        print(f"  первый заход: посты за последние {first_days} дней")
 
     max_read_id = last_id     # докуда прочитали (любые посты)
     written_id = last_id      # докуда реально ЗАПИСАЛИ в таблицу (для надёжного докуда)
@@ -283,6 +288,8 @@ async def process_channel(client, sheet, ch: dict, joins_left: list, persist: bo
                 print(f"  ⏹ достигнут лимит {MAX_POSTS_PER_CHANNEL} постов на канал — стоп")
                 break
             result = classify(text)
+            if result["category"] == "realty" and not ch.get("realty", True):
+                result["is_listing"] = False   # жильё из этой группы не берём
             if result["is_listing"]:
                 pending.add(key)  # чтобы повтор в этом же прогоне не прошёл дважды
                 buffer.append((msg.id, {
@@ -361,7 +368,24 @@ def _make_sink():
     return Sheet()
 
 
+def _single_run_lock():
+    """Два чтения сразу затёрли бы друг другу state.json и dedup.json."""
+    import fcntl
+    f = open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          ".parser.lock"), "w")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return None
+    return f
+
+
 async def main():
+    lock = _single_run_lock()
+    if lock is None:
+        print("⏳ предыдущее чтение ещё идёт — это пропускаю.")
+        return
+    channels = pick(city_arg(sys.argv[1:]))
     api_id = int(os.environ["TG_API_ID"])
     api_hash = os.environ["TG_API_HASH"]
     session = StringSession(os.environ["TG_SESSION"])
@@ -379,14 +403,14 @@ async def main():
         assert isinstance(me, User), "сессия не залогинена как аккаунт"
         print(f"🔑 вошёл как {me.first_name} (id {me.id})")
 
-        for i, ch in enumerate(CHANNELS):
+        for i, ch in enumerate(channels):
             # Защитная сеть: непредвиденный сбой на одном канале не должен
             # ронять весь прогон — сообщаем и идём к следующему.
             try:
                 await process_channel(client, sheet, ch, joins_left, persist, realty)
             except Exception as e:  # noqa: BLE001
                 print(f"  ⚠ канал @{ch['username']} прервался: {e} — иду дальше")
-            if i < len(CHANNELS) - 1:
+            if i < len(channels) - 1:
                 await asyncio.sleep(DELAY_BETWEEN_CHANNELS)
 
     # Счётчик агентств во второй таблице — по свежим копиям.

@@ -7,6 +7,7 @@
 очередь рассылки ничего не пишется: только чтение.
 
 Запуск (в консоли без Shift набирается целиком):  python3 check.py
+Только Пхукет, включая ещё не включённые группы:  python3 check.py phuket
 """
 import asyncio
 from datetime import datetime, timedelta, timezone
@@ -15,10 +16,11 @@ from dotenv import load_dotenv
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 
-from channels import CHANNELS
+from channels import city_arg, pick
 
 load_dotenv()
 import os
+import sys
 
 DAYS = 7
 
@@ -34,7 +36,7 @@ async def main():
     print(f"аккаунт: @{getattr(me, 'username', None) or me.first_name}\n")
 
     since = datetime.now(timezone.utc) - timedelta(days=DAYS)
-    for ch in CHANNELS:
+    for ch in pick(city_arg(sys.argv[1:])):
         u = ch["username"]
         try:
             entity = await client.get_entity(u)

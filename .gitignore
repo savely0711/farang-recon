@@ -23,3 +23,5 @@ dialogs.json.tmp
 outreach.lock
 
 env.before.pace
+.parser.lock
+.prepare.lock

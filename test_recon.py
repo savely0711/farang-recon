@@ -435,6 +435,35 @@ seen, sent, marks = _run_post([_OK], _PIC)
 check("обычный пост идёт как раньше, без сомнений", len(sent) == 1 and not sent[0]["doubt"])
 
 
+# ─────────────── город группы (25.12.2026) ───────────────
+print("\n6б. Город группы")
+import channels  # noqa: E402
+
+phuket = channels.pick("phuket")
+check("без слова читаем только включённые", all(c.get("on", True) for c in channels.pick()))
+check("Паттайя на месте: 14 групп", len(channels.pick("pattaya")) == 14)
+check("«phuket» берёт и ещё не включённые", len(phuket) == 8)
+check("город по имени группы, регистр не важен",
+      channels.city_of("PhuketO") == "phuket" and channels.city_of("neizvestnaya") == "pattaya")
+check("город из аргументов", channels.city_arg(["d31", "phuket", "25"]) == "phuket"
+      and channels.city_arg(["300"]) is None)
+check("жильё — только из island_rental",
+      [c["username"] for c in phuket if c["realty"]] == ["island_rental"])
+_row = lambda c: {"link": f"https://t.me/{c}/5"}  # noqa: E731
+_on = channels._BY_NAME["phuketo"]["on"]
+channels._BY_NAME["phuketo"]["on"] = False
+prepare.CITY = None
+check("расписание не трогает выключенную группу",
+      prepare._wanted(_row("pattaya01")) and not prepare._wanted(_row("phuketo")))
+prepare.CITY = "phuket"
+check("запуск «phuket» не берёт Паттайю",
+      prepare._wanted(_row("phuketo")) and not prepare._wanted(_row("pattaya01")))
+prepare.CITY = None
+channels._BY_NAME["phuketo"]["on"] = _on
+check("город уходит на сайт", _run_post([_OK], _PIC)[1][0]["city_slug"] == "pattaya")
+check("ИИ знает город поста", "Пхукет" in build._city_hint("phuket"))
+
+
 # ─────────────── phash.py (отпечаток картинки) ───────────────
 print("\n7. Отпечаток картинки (phash.py)")
 import io  # noqa: E402
