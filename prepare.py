@@ -419,7 +419,7 @@ async def main() -> int:
     lock = _single_run_lock()
     if lock is None:
         print("⏳ предыдущий прогон ещё идёт — этот пропускаю.")
-        return 0
+        return 3   # «занято» — для fullnow.py
     sheet = Sheet()
     site = Site()
     if not DRY and not site.ready:

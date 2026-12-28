@@ -87,63 +87,63 @@ CHANNELS = [
         "tab": "it_market_pattaya",
     },
     # --- ПХУКЕТ (состав утвердил Савелий 28.12.2026) ---
-    # on=False — группа пока не в расписании: её берёт только ручной запуск со
-    # словом «phuket» (check.py / runnow.py / preparenow.py).
+    # В расписании с 28.12.2026. Поле "on": False убирает группу из расписания:
+    # тогда её берёт только ручной запуск со словом «phuket».
     {
         "username": "phuketo", "title": "Пхукет Объявления", "tab": "phuketo",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "phuket2nd", "title": "Пхукет Барахолка", "tab": "phuket2nd",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "fixusphuket", "title": "Пхукет Барахолка Авито", "tab": "fixusphuket",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pkhuket_obyavlenia1", "title": "Пхукет: pkhuket_obyavlenia1", "tab": "pkhuket_obyavlenia1",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pxuketbr", "title": "Пхукет Барахолка №1 (pxuketbr)", "tab": "pxuketbr",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pxuketa", "title": "Пхукет Барахолка #1 (pxuketa)", "tab": "pxuketa",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pkhuket_barakholka", "title": "Пхукет Барахолка / Доска Объявлений", "tab": "pkhuket_barakholka",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pkhuket_barakholka1", "title": "Пхукет: pkhuket_barakholka1", "tab": "pkhuket_barakholka1",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "barakholka_pkhuket", "title": "Пхукет: barakholka_pkhuket", "tab": "barakholka_pkhuket",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pkhuket", "title": "Пхукет Чат Объявления Услуги", "tab": "pkhuket",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pkhuketc", "title": "Пхукет: pkhuketc", "tab": "pkhuketc",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "chat_pkhuket", "title": "Пхукет чат Объявления Барахолка Недвижимость", "tab": "chat_pkhuket",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "pkhuket_chatt", "title": "Пхукет Чат Общения Объявления", "tab": "pkhuket_chatt",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
     {
         "username": "svoi_phuket_ads", "title": "Свои на Пхукете Объявления", "tab": "svoi_phuket_ads",
-        "city": "phuket", "first_days": 30, "on": False,
+        "city": "phuket", "first_days": 30,
     },
 ]
 

@@ -450,7 +450,7 @@ check("город из аргументов", channels.city_arg(["d31", "phuket"
 check("отклонённых групп нет в чтении",
       not [c for c in channels.CHANNELS if channels.is_rejected(c["username"])])
 _row = lambda c: {"link": f"https://t.me/{c}/5"}  # noqa: E731
-_on = channels._BY_NAME["phuketo"]["on"]
+_on = channels._BY_NAME["phuketo"].get("on", True)
 channels._BY_NAME["phuketo"]["on"] = False
 prepare.CITY = None
 check("расписание не трогает выключенную группу",
