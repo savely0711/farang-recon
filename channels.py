@@ -86,47 +86,79 @@ CHANNELS = [
         "title": "Барахолка и аренда IT тусовки",   # ~0,4 тыс., ядро аудитории
         "tab": "it_market_pattaya",
     },
-    # --- ПХУКЕТ (25.12.2026, решение Савелия: владельцы групп разрешили перенос) ---
+    # --- ПХУКЕТ (состав утвердил Савелий 28.12.2026) ---
     # on=False — группа пока не в расписании: её берёт только ручной запуск со
-    # словом «phuket» (check.py / runnow.py / preparenow.py). realty=False —
-    # объявления о жилье из этой группы не берём (жильё — только из island_rental).
+    # словом «phuket» (check.py / runnow.py / preparenow.py).
     {
         "username": "phuketo", "title": "Пхукет Объявления", "tab": "phuketo",
-        "city": "phuket", "first_days": 30, "realty": False, "on": False,
+        "city": "phuket", "first_days": 30, "on": False,
     },
     {
         "username": "phuket2nd", "title": "Пхукет Барахолка", "tab": "phuket2nd",
-        "city": "phuket", "first_days": 30, "realty": False, "on": False,
-    },
-    {
-        "username": "pkhuketb", "title": "Пхукет Объявления / Барахолка", "tab": "pkhuketb",
-        "city": "phuket", "first_days": 30, "realty": False, "on": False,
-    },
-    {
-        "username": "phuketsell", "title": "Пхукет барахолка N1", "tab": "phuketsell",
-        "city": "phuket", "first_days": 30, "realty": False, "on": False,
-    },
-    {
-        "username": "phuketmotorent", "title": "Пхукет Авто Мото Скутер", "tab": "phuketmotorent",
-        "city": "phuket", "first_days": 30, "realty": False, "on": False,
-    },
-    {
-        "username": "island_rental", "title": "Недвижимость Пхукет", "tab": "island_rental",
-        "city": "phuket", "first_days": 30, "realty": True, "on": False,
+        "city": "phuket", "first_days": 30, "on": False,
     },
     {
         "username": "fixusphuket", "title": "Пхукет Барахолка Авито", "tab": "fixusphuket",
-        "city": "phuket", "first_days": 30, "realty": False, "on": False,
+        "city": "phuket", "first_days": 30, "on": False,
     },
     {
-        "username": "phuket_sales", "title": "Пхукет Барахолка Объявления", "tab": "phuket_sales",
-        "city": "phuket", "first_days": 30, "realty": False, "on": False,
+        "username": "pkhuket_obyavlenia1", "title": "Пхукет: pkhuket_obyavlenia1", "tab": "pkhuket_obyavlenia1",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "pxuketbr", "title": "Пхукет Барахолка №1 (pxuketbr)", "tab": "pxuketbr",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "pxuketa", "title": "Пхукет Барахолка #1 (pxuketa)", "tab": "pxuketa",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "pkhuket_barakholka", "title": "Пхукет Барахолка / Доска Объявлений", "tab": "pkhuket_barakholka",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "pkhuket_barakholka1", "title": "Пхукет: pkhuket_barakholka1", "tab": "pkhuket_barakholka1",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "barakholka_pkhuket", "title": "Пхукет: barakholka_pkhuket", "tab": "barakholka_pkhuket",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "pkhuket", "title": "Пхукет Чат Объявления Услуги", "tab": "pkhuket",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "pkhuketc", "title": "Пхукет: pkhuketc", "tab": "pkhuketc",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "chat_pkhuket", "title": "Пхукет чат Объявления Барахолка Недвижимость", "tab": "chat_pkhuket",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "pkhuket_chatt", "title": "Пхукет Чат Общения Объявления", "tab": "pkhuket_chatt",
+        "city": "phuket", "first_days": 30, "on": False,
+    },
+    {
+        "username": "svoi_phuket_ads", "title": "Свои на Пхукете Объявления", "tab": "svoi_phuket_ads",
+        "city": "phuket", "first_days": 30, "on": False,
     },
 ]
 
 DEFAULT_CITY = "pattaya"
 CITIES = {"pattaya": "Паттайя", "phuket": "Пхукет"}   # slug — как на сайте (lib/cities.ts)
 _BY_NAME = {c["username"].lower(): c for c in CHANNELS}
+
+# Не подходят для мониторинга (Савелий, 28.12.2026). НЕ СТИРАТЬ: посты части этих
+# групп уже лежат в таблице, и без запрета ушли бы на сайт как Паттайя.
+REJECTED = {"pkhuketb", "phuketsell", "phuketmotorent", "island_rental",
+            "phuket_sales", "rentbuyphuket", "adsphuket"}
+
+
+def is_rejected(username: str) -> bool:
+    return (username or "").lower() in REJECTED
 
 
 def city_of(username: str) -> str:
@@ -136,6 +168,8 @@ def city_of(username: str) -> str:
 
 def is_on(username: str) -> bool:
     """В расписании ли группа. Незнакомые (недвижимость) — да."""
+    if is_rejected(username):
+        return False
     return _BY_NAME.get((username or "").lower(), {}).get("on", True)
 
 

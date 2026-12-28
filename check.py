@@ -51,7 +51,7 @@ async def main():
                 last = msg.date
             mark = "ok" if n else "пусто"
             last_s = last.strftime("%d.%m %H:%M") if last else "-"
-            print(f"  {mark:6} @{u}: постов за {DAYS} дней {n}, последний {last_s}")
+            print(f"  {mark:6} @{u}: постов за {DAYS} дней {n}, последний {last_s} — {getattr(entity, 'title', '')[:45]}")
         except Exception as e:  # noqa: BLE001
             print(f"  ОШИБКА ЧТЕНИЯ @{u}: {e}")
         await asyncio.sleep(2)

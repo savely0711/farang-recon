@@ -442,20 +442,22 @@ import channels  # noqa: E402
 phuket = channels.pick("phuket")
 check("без слова читаем только включённые", all(c.get("on", True) for c in channels.pick()))
 check("Паттайя на месте: 14 групп", len(channels.pick("pattaya")) == 14)
-check("«phuket» берёт и ещё не включённые", len(phuket) == 8)
+check("«phuket» берёт и ещё не включённые", len(phuket) == 14)
 check("город по имени группы, регистр не важен",
       channels.city_of("PhuketO") == "phuket" and channels.city_of("neizvestnaya") == "pattaya")
 check("город из аргументов", channels.city_arg(["d31", "phuket", "25"]) == "phuket"
       and channels.city_arg(["300"]) is None)
-check("жильё — только из island_rental",
-      [c["username"] for c in phuket if c["realty"]] == ["island_rental"])
+check("отклонённых групп нет в чтении",
+      not [c for c in channels.CHANNELS if channels.is_rejected(c["username"])])
 _row = lambda c: {"link": f"https://t.me/{c}/5"}  # noqa: E731
 _on = channels._BY_NAME["phuketo"]["on"]
 channels._BY_NAME["phuketo"]["on"] = False
 prepare.CITY = None
 check("расписание не трогает выключенную группу",
       prepare._wanted(_row("pattaya01")) and not prepare._wanted(_row("phuketo")))
+check("посты отклонённой группы не уходят как Паттайя", not prepare._wanted(_row("island_rental")))
 prepare.CITY = "phuket"
+check("и при запуске по Пхукету тоже", not prepare._wanted(_row("pkhuketb")))
 check("запуск «phuket» не берёт Паттайю",
       prepare._wanted(_row("phuketo")) and not prepare._wanted(_row("pattaya01")))
 prepare.CITY = None

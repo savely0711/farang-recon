@@ -73,7 +73,7 @@ from telethon.errors import FloodWaitError
 from telethon.sessions import StringSession
 
 from build import build_listing, manual_card
-from channels import city_arg, city_of, is_on
+from channels import city_arg, city_of, is_on, is_rejected
 from phash import fingerprint
 from sheets import SITE_LIVE, SITE_REVIEW, Sheet
 
@@ -397,6 +397,8 @@ def _wanted(row: dict) -> bool:
     """Подходит ли строка этому прогону: по городу или по включённым группам."""
     m = LINK_RE.match(row.get("link") or "")
     channel = m.group(1) if m else ""
+    if is_rejected(channel):
+        return False
     return city_of(channel) == CITY if CITY else is_on(channel)
 
 
