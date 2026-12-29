@@ -147,6 +147,10 @@ def _shrink(raw: bytes) -> tuple[bytes, str] | None:
         return (raw, "jpg") if len(raw) <= 3_000_000 else None
 
 
+# Сколько снимков последнего поста не скачалось (сбой, а не «фото нет»).
+LOST = [0]
+
+
 async def _collect_photos(client, entity, msg) -> list[dict]:
     """Все снимки поста. Если пост — часть альбома, добираем соседние
     сообщения с тем же grouped_id (Telegram шлёт альбом отдельными записями)."""
@@ -165,6 +169,7 @@ async def _collect_photos(client, entity, msg) -> list[dict]:
         messages.sort(key=lambda m: m.id)
 
     out: list[dict] = []
+    LOST[0] = 0
     for m in messages:
         if len(out) >= MAX_PHOTOS:
             break
@@ -174,8 +179,10 @@ async def _collect_photos(client, entity, msg) -> list[dict]:
             raw = await asyncio.wait_for(client.download_media(m, file=bytes), timeout=60)
         except Exception as e:  # noqa: BLE001
             print(f"    ⚠ снимок не скачался: {e}")
+            LOST[0] += 1
             continue
         if not raw:
+            LOST[0] += 1
             continue
         small = _shrink(raw)
         if not small:
@@ -322,6 +329,17 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
     if photos is None:
         photos = await _collect_photos(client, entity, msg)
 
+    # Ни фото, ни цены — на сайт не берём, даже на проверку (решение Савелия
+    # 29.12.2026). Услуги — исключение. Фото было, но не скачалось — строку не
+    # помечаем: пост останется в очереди и пойдёт следующим прогоном.
+    if (not photos and not card["is_free"] and not card["price_thb"]
+            and card["category"] != "services"):
+        if LOST[0]:
+            stats["fail"] += 1
+            print("    ⏭ фото не скачалось, цены нет — попробую в следующий раз")
+            return
+        return fail("нет ни фото, ни цены")
+
     price = (
         "даром" if card["is_free"]
         else "договорная" if card["is_negotiable"]
@@ -343,6 +361,7 @@ async def process_row(client, site, sheet, row: dict, stats: dict,
 
     payload = {
         "source_url": link,
+        "posted_at": msg.date.isoformat() if msg.date else None,
         "author_username": nick,
         "title": card["title"],
         "description": card["description"],
