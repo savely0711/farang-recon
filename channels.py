@@ -145,6 +145,10 @@ CHANNELS = [
         "username": "svoi_phuket_ads", "title": "Свои на Пхукете Объявления", "tab": "svoi_phuket_ads",
         "city": "phuket", "first_days": 30,
     },
+    {
+        "username": "barakholka_pkhuketa", "title": "Пхукет Барахолка Объявления (barakholka_pkhuketa)",
+        "tab": "barakholka_pkhuketa", "city": "phuket", "first_days": 30,   # 29.12.2026
+    },
 ]
 
 DEFAULT_CITY = "pattaya"

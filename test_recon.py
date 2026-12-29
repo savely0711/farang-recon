@@ -442,7 +442,7 @@ import channels  # noqa: E402
 phuket = channels.pick("phuket")
 check("без слова читаем только включённые", all(c.get("on", True) for c in channels.pick()))
 check("Паттайя на месте: 14 групп", len(channels.pick("pattaya")) == 14)
-check("«phuket» берёт и ещё не включённые", len(phuket) == 14)
+check("«phuket» берёт и ещё не включённые", len(phuket) == 15)
 check("город по имени группы, регистр не важен",
       channels.city_of("PhuketO") == "phuket" and channels.city_of("neizvestnaya") == "pattaya")
 check("город из аргументов", channels.city_arg(["d31", "phuket", "25"]) == "phuket"
